@@ -720,14 +720,20 @@ def _fit_simplex_weights_for_var(
     m = preds_m.shape[0]
     p_flat = preds_m.reshape(m, -1).astype(np.float64)
     y_flat = target.reshape(-1).astype(np.float64)
+    assert p_flat.shape[1] == y_flat.shape[0], f"shape mismatch {preds_m.shape} vs {target.shape}"
     w0 = np.ones(m, dtype=np.float64) / float(m)
+    # Gram-matrix form: MSE(w) = w'Gw - 2b'w + c (fast, avoids touching millions of pixels per eval)
+    n_el = float(y_flat.shape[0])
+    gram = (p_flat @ p_flat.T) / n_el
+    b_vec = (p_flat @ y_flat) / n_el
+    c_const = float(y_flat @ y_flat) / n_el
 
     try:
         from scipy.optimize import minimize
 
         def obj(w: np.ndarray) -> float:
-            blend = w @ p_flat
-            rmse = float(np.sqrt(np.mean((blend - y_flat) ** 2) + 1e-12))
+            mse = float(w @ gram @ w - 2.0 * (b_vec @ w) + c_const)
+            rmse = float(np.sqrt(max(mse, 0.0) + 1e-12))
             return rmse + l2_reg * float(np.sum((w - w0) ** 2))
 
         res = minimize(
@@ -745,10 +751,9 @@ def _fit_simplex_weights_for_var(
         w = w0.copy()
         lr = 0.2
         for _ in range(250):
-            blend = w @ p_flat
-            err = blend - y_flat
-            rmse = np.sqrt(np.mean(err ** 2) + 1e-12)
-            grad = (p_flat @ err) / (len(y_flat) * rmse) + 2.0 * l2_reg * (w - w0)
+            mse = float(w @ gram @ w - 2.0 * (b_vec @ w) + c_const)
+            rmse = np.sqrt(max(mse, 0.0) + 1e-12)
+            grad = (gram @ w - b_vec) / rmse + 2.0 * l2_reg * (w - w0)
             w = w - lr * grad
             # Simplex projection
             u = np.sort(w)[::-1]
@@ -798,16 +803,26 @@ def optimize_ensemble_blend(
     nested_band = np.empty_like(Y_eval, dtype=np.float32)
 
     for fi in range(len(folds)):
-        tr_m = fold_ids != fi
-        va_m = fold_ids == fi
+        tr_idx_f = np.flatnonzero(fold_ids != fi)
+        va_idx_f = np.flatnonzero(fold_ids == fi)
+        # Materialize explicit (M, n, 70, 35, 4) slices to avoid NumPy advanced-index axis reordering
+        stack_tr = oof_stack[:, tr_idx_f]
+        stack_va = oof_stack[:, va_idx_f]
+        y_tr_f = Y_eval[tr_idx_f]
         for v_idx in range(4):
-            wg = _fit_simplex_weights_for_var(oof_stack[:, tr_m, :, :, v_idx], Y_eval[tr_m, :, :, v_idx])
-            nested_global[va_m, :, :, v_idx] = np.tensordot(wg, oof_stack[:, va_m, :, :, v_idx], axes=(0, 0))
+            wg = _fit_simplex_weights_for_var(stack_tr[..., v_idx], y_tr_f[..., v_idx])
+            nested_global[va_idx_f, :, :, v_idx] = np.tensordot(wg, stack_va[..., v_idx], axes=(0, 0))
             for bm in band_masks:
-                wb = _fit_simplex_weights_for_var(
-                    oof_stack[:, tr_m][:, :, bm, v_idx], Y_eval[tr_m][:, bm, v_idx], l2_reg=5e-3
-                )
-                nested_band[va_m][:, bm, v_idx] = np.tensordot(wb, oof_stack[:, va_m][:, :, bm, v_idx], axes=(0, 0))
+                if not bm.any():
+                    continue
+                p_tr_b = stack_tr[..., v_idx][:, :, bm]   # (M, n_tr, n_pix_band)
+                y_tr_b = y_tr_f[..., v_idx][:, bm]        # (n_tr, n_pix_band)
+                wb = _fit_simplex_weights_for_var(p_tr_b, y_tr_b, l2_reg=5e-3)
+                p_va_b = stack_va[..., v_idx][:, :, bm]
+                blended_b = np.tensordot(wb, p_va_b, axes=(0, 0))  # (n_va, n_pix_band)
+                tmp = nested_band[va_idx_f, :, :, v_idx]            # (n_va, 70, 35) copy
+                tmp[:, bm] = blended_b
+                nested_band[va_idx_f, :, :, v_idx] = tmp
 
     sc_global = compute_skill_score(postprocess_predictions(nested_global), Y_eval, only_3h=False)
     sc_band = compute_skill_score(postprocess_predictions(nested_band), Y_eval, only_3h=False)
@@ -822,7 +837,7 @@ def optimize_ensemble_blend(
         for bi, bm in enumerate(band_masks):
             for v_idx in range(4):
                 w_band[bi, :, v_idx] = _fit_simplex_weights_for_var(
-                    oof_stack[:, :, bm, v_idx], Y_eval[:, bm, v_idx], l2_reg=5e-3
+                    oof_stack[..., v_idx][:, :, bm], Y_eval[..., v_idx][:, bm], l2_reg=5e-3
                 )
         blend_cfg = {
             "mode": "band",
