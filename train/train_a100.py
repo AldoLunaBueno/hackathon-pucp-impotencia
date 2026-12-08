@@ -1,11 +1,11 @@
 """
-Colab Pro (A100 GPU) Multi-Paradigm Training, Temporal CV, OOF Stacking,
-Teammate Branch Blending, and Unified Export Pipeline.
+V2 Colab Pro (A100 GPU) Causal Rolling-Origin Training, Dual-Expert Zoo,
+OOF Stacking, and Unified <95 MB Export Pipeline.
 
 Stages:
-  --stage stage1      : Data audit + Physical Priors + PerPixelAffineAnchor + MultiScalePixelRidge
-  --stage stage2      : 3-Fold Temporal CV across CrossAttnUNet, ViTFNO, ConvGRU3D, GBDT + Stacking
-  --stage full_submit : Multi-seed refit on 100% train.npz -> models/modelo.pt (<95 MB) + submission.csv(.zip)
+  --stage stage1      : Causal 3-fold benchmark of CleanPhysicalBase (recency check) + PixelRidge
+  --stage stage2      : Causal 3-fold CV of (Thermo + Wind) experts across 3 diverse families + OOF stacking
+  --stage full_submit : Multi-seed 100% train refit -> models/modelo.pt (<95 MB) + submission.csv(.zip)
   --stage all         : Run stage1 -> stage2 -> full_submit sequentially
 """
 from __future__ import annotations
@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import math
 import os
 import sys
 import time
@@ -30,30 +31,28 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from app.downscaler import (
+    DEFAULT_LAPSE_RATE,
     OFFICIAL_DENOMS,
-    OFFSETS_DEFAULT,
+    OFFSETS_V2,
+    THERMO_IDX,
     VARS,
+    WIND_IDX,
+    CleanPhysicalBase,
     MultiScalePixelRidge,
-    PerPixelAffineAnchor,
-    build_24h_rolling_gfs_stats,
     build_grid_sample_coords,
-    build_lgbm_pixel_features,
-    build_neural_feature_tensors,
-    compute_dynamic_wrf_physics,
-    compute_gfs_thermodynamics,
-    compute_norm_stats,
+    build_v2_arrays,
+    compute_recency_weights,
     compute_skill_score,
     compute_static_terrain_features,
-    extract_hours,
-    nearest_offset_indices_and_deltas,
+    compute_v2_fold_stats,
     postprocess_predictions,
     predict_from_checkpoint,
 )
 from train.models_zoo import (
     ModelEMA,
-    OfficialSkillLoss,
-    build_neural_model,
-    same_hour_mixup_batch,
+    ThermoPhysicsLoss,
+    WindPhysicsLoss,
+    build_expert_model,
 )
 
 
@@ -64,13 +63,7 @@ def find_data_file(name: str, data_dir: Optional[str] = None) -> Path:
     candidates: List[Path] = []
     if data_dir:
         candidates.append(Path(data_dir) / name)
-    candidates.extend(
-        [
-            REPO_ROOT / "data" / name,
-            Path.cwd() / "data" / name,
-            Path.cwd() / name,
-        ]
-    )
+    candidates.extend([REPO_ROOT / "data" / name, Path.cwd() / "data" / name, Path.cwd() / name])
     for p in candidates:
         if p.exists():
             return p
@@ -79,7 +72,7 @@ def find_data_file(name: str, data_dir: Optional[str] = None) -> Path:
             hits = glob.glob(f"{root}/**/{name}", recursive=True)
             if hits:
                 return Path(hits[0])
-    raise FileNotFoundError(f"Could not find official competition file: {name}")
+    raise FileNotFoundError(f"Could not locate official competition file: {name}")
 
 
 def get_amp_dtype(device: torch.device) -> Optional[torch.dtype]:
@@ -91,34 +84,37 @@ def get_amp_dtype(device: torch.device) -> Optional[torch.dtype]:
 
 
 # ---------------------------------------------------------------------------
-# Temporal CV Folds with 12h Embargo (Zero Leakage)
+# Strictly Causal Rolling-Origin Temporal Folds (24h purge, zero future data)
 # ---------------------------------------------------------------------------
-FOLD_SPECS: Tuple[Tuple[str, str, str], ...] = (
-    ("fold_0", "2024050100", "2024051600"),
-    ("fold_1", "2024052500", "2024060900"),
-    ("fold_2", "2024061600", "2099010100"),
+CAUSAL_FOLD_SPECS: Tuple[Tuple[str, str, str], ...] = (
+    ("causal_0", "2024051600", "2024060100"),  # May 16-31 (trained strictly <= May 15)
+    ("causal_1", "2024060100", "2024061600"),  # Jun 01-15 (trained strictly <= May 31)
+    ("causal_2", "2024061600", "2099010100"),  # Jun 16-30 (trained strictly <= Jun 15; primary holdout)
 )
 
 
-def make_temporal_folds(
+def make_causal_rolling_folds(
     times: Sequence[str],
-    embargo_hours: int = 12,
+    purge_hours: int = 24,
 ) -> List[Dict[str, Any]]:
+    """
+    Expanding-window strictly causal folds: for every validation block, training uses
+    ONLY timestamps <= (val_start - purge_hours). Zero future leakage.
+    """
     ts = pd.to_datetime([str(t) for t in times], format="%Y%m%d%H")
     t_str = np.asarray([str(t) for t in times])
+    purge = pd.Timedelta(hours=int(purge_hours))
     folds: List[Dict[str, Any]] = []
-    emb = pd.Timedelta(hours=embargo_hours)
 
-    for name, start_s, end_s in FOLD_SPECS:
+    for name, start_s, end_s in CAUSAL_FOLD_SPECS:
         val_mask = (t_str >= start_s) & (t_str < end_s)
         val_idx = np.flatnonzero(val_mask)
         if val_idx.size == 0:
             continue
         t_val_min = ts[val_idx].min()
-        t_val_max = ts[val_idx].max()
-        # Exclude validation window +/- embargo_hours from training
-        trn_mask = (ts < (t_val_min - emb)) | (ts > (t_val_max + emb))
+        trn_mask = ts <= (t_val_min - purge)
         trn_idx = np.flatnonzero(trn_mask)
+        assert ts[trn_idx].max() <= t_val_min - purge, f"Causal leakage detected in {name}!"
         folds.append(
             {
                 "name": name,
@@ -131,23 +127,11 @@ def make_temporal_folds(
     return folds
 
 
-def build_recency_weights(times: Sequence[str], indices: np.ndarray, power: float) -> np.ndarray:
-    if power <= 0.0:
-        return np.ones(len(indices), dtype=np.float32)
-    ts = pd.to_datetime([str(times[i]) for i in indices], format="%Y%m%d%H")
-    hours_val = (ts.astype("int64") // 3_600_000_000_000).to_numpy(dtype=np.float64)
-    span = max(hours_val.max() - hours_val.min(), 1.0)
-    norm_t = (hours_val - hours_val.min()) / span
-    w = (0.5 + norm_t) ** float(power)
-    w = w / np.mean(w)
-    return w.astype(np.float32)
-
-
 # ---------------------------------------------------------------------------
-# Precomputed Feature Cache (shared across all folds and model families)
+# Precomputed V2 Feature Cache
 # ---------------------------------------------------------------------------
-class FeatureCache:
-    def __init__(self, data_dir: Optional[str] = None) -> None:
+class FeatureCacheV2:
+    def __init__(self, data_dir: Optional[str] = None, lapse_rate: float = DEFAULT_LAPSE_RATE) -> None:
         t0 = time.time()
         tr = np.load(find_data_file("train.npz", data_dir))
         te = np.load(find_data_file("test.npz", data_dir))
@@ -160,6 +144,7 @@ class FeatureCache:
         self.X_te = te["X"].astype(np.float32)
         self.t_te = te["times"].astype(str)
         self.static = {k: st[k] for k in st.files}
+        self.lapse_rate = float(lapse_rate)
 
         print(
             f"[Data] Train X={self.X_tr.shape}, Y={self.Y_tr.shape} ({self.t_tr[0]}->{self.t_tr[-1]}) | "
@@ -170,62 +155,31 @@ class FeatureCache:
 
         self.terrain_dict = compute_static_terrain_features(self.static)
         self.grid_coords = build_grid_sample_coords(self.static)
-        self.h_tr = extract_hours(self.t_tr)
-        self.h_te = extract_hours(self.t_te)
 
-        print("[Features] Computing 24h rolling stats, thermodynamics, Winstral Sx, and 3 km priors...")
-        self.roll_tr = build_24h_rolling_gfs_stats(self.X_tr, self.t_tr)
-        self.roll_te = build_24h_rolling_gfs_stats(self.X_te, self.t_te)
-
-        self.thermo_tr = compute_gfs_thermodynamics(self.X_tr)
-        self.thermo_te = compute_gfs_thermodynamics(self.X_te)
-
-        self.phys_tr, self.dyn_tr = compute_dynamic_wrf_physics(
-            self.X_tr, self.static, self.terrain_dict, self.h_tr
+        print("[Features V2] Computing 11-step GFS windows, 32 synoptic ch, 22 topo ch, 16 dyn ch...")
+        self.tr_arr = build_v2_arrays(
+            self.X_tr, self.t_tr, self.static, offsets=OFFSETS_V2,
+            terrain_dict=self.terrain_dict, lapse_rate_k_per_km=self.lapse_rate,
         )
-        self.phys_te, self.dyn_te = compute_dynamic_wrf_physics(
-            self.X_te, self.static, self.terrain_dict, self.h_te
+        self.te_arr = build_v2_arrays(
+            self.X_te, self.t_te, self.static, offsets=OFFSETS_V2,
+            terrain_dict=self.terrain_dict, lapse_rate_k_per_km=self.lapse_rate,
         )
 
-        tr_tensors = build_neural_feature_tensors(
-            self.X_tr,
-            self.t_tr,
-            self.static,
-            offsets=OFFSETS_DEFAULT,
-            terrain_dict=self.terrain_dict,
-            rolling_24h=self.roll_tr,
-            gfs_thermo=self.thermo_tr,
-            dyn_feats=self.dyn_tr,
-        )
-        te_tensors = build_neural_feature_tensors(
-            self.X_te,
-            self.t_te,
-            self.static,
-            offsets=OFFSETS_DEFAULT,
-            terrain_dict=self.terrain_dict,
-            rolling_24h=self.roll_te,
-            gfs_thermo=self.thermo_te,
-            dyn_feats=self.dyn_te,
-        )
-        self.x_gfs_tr = tr_tensors["x_gfs"]
-        self.x_wrf_tr = tr_tensors["x_wrf"]
-        self.x_gfs_te = te_tensors["x_gfs"]
-        self.x_wrf_te = te_tensors["x_wrf"]
-
-        # Map t -> consecutive (t-1, t+1) indices in train for ConvGRU3D aux supervision
         ts_tr = pd.to_datetime([str(t) for t in self.t_tr], format="%Y%m%d%H")
         pos_tr = {t: i for i, t in enumerate(ts_tr)}
         self.prev_idx_tr = np.array([pos_tr.get(t - pd.Timedelta(hours=1), -1) for t in ts_tr], dtype=np.int64)
         self.next_idx_tr = np.array([pos_tr.get(t + pd.Timedelta(hours=1), -1) for t in ts_tr], dtype=np.int64)
 
         print(
-            f"[Features] Ready in {time.time() - t0:.1f}s | "
-            f"x_gfs={self.x_gfs_tr.shape}, x_wrf={self.x_wrf_tr.shape}, topo={self.terrain_dict['terrain_stack'].shape}"
+            f"[Features V2] Ready in {time.time() - t0:.1f}s | "
+            f"seq={self.tr_arr['seq'].shape}, derived={self.tr_arr['derived'].shape}, "
+            f"dyn_wrf={self.tr_arr['dyn_wrf'].shape}, topo={self.terrain_dict['terrain_stack'].shape}"
         )
 
 
 # ---------------------------------------------------------------------------
-# OOF / Test Persistence & Metric Reporting
+# OOF Persistence & Summary
 # ---------------------------------------------------------------------------
 def save_oof_bundle(
     work_dir: Path,
@@ -238,14 +192,13 @@ def save_oof_bundle(
     out_dir = work_dir / "oof"
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"{model_name}_oof.npz"
-    payload = {
+    payload: Dict[str, Any] = {
         "val_idx": np.asarray(val_idx, dtype=np.int64),
         "oof_pred": np.asarray(oof_pred, dtype=np.float32),
         "test_pred": np.asarray(test_pred, dtype=np.float32),
     }
     if extra:
-        for k, v in extra.items():
-            payload[k] = v
+        payload.update(extra)
     np.savez_compressed(path, **payload)
     return path
 
@@ -267,288 +220,335 @@ def load_all_oof_bundles(work_dir: Path, extra_oof_dir: Optional[str] = None) ->
 
 def evaluate_oof_summary(
     bundles: Dict[str, Dict[str, np.ndarray]],
-    cache: FeatureCache,
+    cache: FeatureCacheV2,
     folds: List[Dict[str, Any]],
 ) -> pd.DataFrame:
-    fold2_val = folds[-1]["val_idx"]
+    jun_val = folds[-1]["val_idx"]
     rows: List[Dict[str, Any]] = []
     for name, b in bundles.items():
         val_idx = b["val_idx"]
         oof_pred = postprocess_predictions(b["oof_pred"])
         res_all = compute_skill_score(oof_pred, cache.Y_tr[val_idx], cache.t_tr[val_idx], only_3h=True)
-
-        # Primary fold_2 metric
-        in_f2 = np.isin(val_idx, fold2_val)
-        if in_f2.any():
-            res_f2 = compute_skill_score(
-                oof_pred[in_f2], cache.Y_tr[val_idx[in_f2]], cache.t_tr[val_idx[in_f2]], only_3h=True
-            )
-            f2_score = res_f2["score"]
-        else:
-            f2_score = float("nan")
-
+        in_jun = np.isin(val_idx, jun_val)
+        jun_sc = (
+            compute_skill_score(oof_pred[in_jun], cache.Y_tr[val_idx[in_jun]], cache.t_tr[val_idx[in_jun]], only_3h=True)["score"]
+            if in_jun.any() else float("nan")
+        )
         rows.append(
             {
                 "model": name,
-                "oof_3h_official": round(res_all["score"], 5),
-                "fold2_3h_official": round(f2_score, 5),
+                "causal_oof_3h": round(res_all["score"], 5),
+                "causal2_jun_3h": round(jun_sc, 5),
                 "rmse_RH": round(res_all["rmse"]["RH"], 4),
                 "rmse_T": round(res_all["rmse"]["T"], 4),
                 "rmse_U": round(res_all["rmse"]["U"], 4),
                 "rmse_V": round(res_all["rmse"]["V"], 4),
             }
         )
-    df = pd.DataFrame(rows).sort_values("oof_3h_official", ascending=False).reset_index(drop=True)
-    return df
+    return pd.DataFrame(rows).sort_values("causal_oof_3h", ascending=False).reset_index(drop=True)
 
 
 # ---------------------------------------------------------------------------
-# Stage 1: Physical Priors + PerPixelAffineAnchor + MultiScalePixelRidge
+# Stage 1: CleanPhysicalBase (recency test) + Compact MultiScalePixelRidge
 # ---------------------------------------------------------------------------
 def run_stage1(
-    cache: FeatureCache,
+    cache: FeatureCacheV2,
     folds: List[Dict[str, Any]],
     work_dir: Path,
-    recency_power: float = 0.0,
-) -> Dict[str, Dict[str, np.ndarray]]:
-    print("\n=== STAGE 1: Physical Priors + PerPixelAffineAnchor + MultiScalePixelRidge ===")
+    recency_override: Optional[float] = None,
+) -> Tuple[Dict[str, Dict[str, np.ndarray]], float]:
+    print("\n=== STAGE 1 (Causal): CleanPhysicalBase + Compact MultiScalePixelRidge ===")
     all_val_idx = np.concatenate([f["val_idx"] for f in folds])
     n_val_total = len(all_val_idx)
-    n_test = len(cache.X_te)
 
-    oof_phys = postprocess_predictions(cache.phys_tr[all_val_idx])
-    te_phys = postprocess_predictions(cache.phys_te)
-    save_oof_bundle(work_dir, "phys_prior", all_val_idx, oof_phys, te_phys)
+    # Compare recency_alpha=0.0 vs 0.35 on Causal OOF unless explicitly overridden
+    alphas_to_test = [float(recency_override)] if recency_override is not None else [0.0, 0.35]
+    best_alpha = alphas_to_test[0]
+    best_base_score = -1e9
+    best_fold_bases: Dict[str, Dict[str, np.ndarray]] = {}
+    best_oof_base = None
+    best_te_base = None
 
-    oof_anchor = np.empty((n_val_total, 70, 35, 4), dtype=np.float32)
-    te_anchor_folds = []
+    for alpha in alphas_to_test:
+        oof_b = np.empty((n_val_total, 70, 35, 4), dtype=np.float32)
+        te_bs = []
+        fb: Dict[str, Dict[str, np.ndarray]] = {}
+        off = 0
+        for fold in folds:
+            trn_idx, val_idx = fold["trn_idx"], fold["val_idx"]
+            base = CleanPhysicalBase(lapse_rate_k_per_km=cache.lapse_rate).fit(
+                cache.X_tr[trn_idx], cache.Y_tr[trn_idx], cache.t_tr[trn_idx],
+                cache.static, terrain_dict=cache.terrain_dict,
+                anchor=cache.tr_arr["anchor"][trn_idx], recency_alpha=alpha,
+            )
+            b_trn = base.predict(cache.X_tr[trn_idx], cache.t_tr[trn_idx], cache.static, cache.terrain_dict, cache.tr_arr["anchor"][trn_idx])
+            b_val = base.predict(cache.X_tr[val_idx], cache.t_tr[val_idx], cache.static, cache.terrain_dict, cache.tr_arr["anchor"][val_idx])
+            b_te = base.predict(cache.X_te, cache.t_te, cache.static, cache.terrain_dict, cache.te_arr["anchor"])
+            k = len(val_idx)
+            oof_b[off : off + k] = b_val
+            off += k
+            te_bs.append(b_te)
+            fb[fold["name"]] = {"base_trn": b_trn, "base_val": b_val, "base_te": b_te}
+        sc = compute_skill_score(oof_b, cache.Y_tr[all_val_idx], cache.t_tr[all_val_idx], only_3h=True)["score"]
+        print(f"  CleanPhysicalBase (recency_alpha={alpha:.2f}) -> causal_oof_3h={sc:.5f}")
+        if sc > best_base_score:
+            best_base_score = sc
+            best_alpha = alpha
+            best_fold_bases = fb
+            best_oof_base = oof_b
+            best_te_base = np.mean(te_bs, axis=0).astype(np.float32)
+
+    print(f"  -> Selected recency_alpha={best_alpha:.2f} (causal_oof_3h={best_base_score:.5f})")
+    save_oof_bundle(work_dir, "phys_base", all_val_idx, best_oof_base, best_te_base)
+
+    # Fit compact MultiScalePixelRidge in parallel on (Y - CleanPhysicalBase)
     oof_ridge = np.empty((n_val_total, 70, 35, 4), dtype=np.float32)
     te_ridge_folds = []
-
-    # Also store per-fold anchor predictions for training neural networks leak-free
-    fold_anchors: Dict[str, Dict[str, np.ndarray]] = {}
-
-    offset = 0
+    off = 0
     for fold in folds:
         t0 = time.time()
-        trn_idx = fold["trn_idx"]
-        val_idx = fold["val_idx"]
-        sw = build_recency_weights(cache.t_tr, trn_idx, power=recency_power)
-
-        anchor = PerPixelAffineAnchor().fit(
-            cache.X_tr[trn_idx],
-            cache.Y_tr[trn_idx],
-            cache.t_tr[trn_idx],
-            cache.static,
-            terrain_dict=cache.terrain_dict,
-            dyn_feats=cache.dyn_tr[trn_idx],
+        fn = fold["name"]
+        trn_idx, val_idx = fold["trn_idx"], fold["val_idx"]
+        sw = compute_recency_weights(cache.t_tr, trn_idx, alpha=best_alpha)
+        ridge = MultiScalePixelRidge(n_pca=96, n_rff=96, n_inter=32).fit(
+            cache.X_tr[trn_idx], cache.Y_tr[trn_idx], cache.t_tr[trn_idx],
+            base_pred=best_fold_bases[fn]["base_trn"],
+            rolling_24h=cache.tr_arr["rolling"][trn_idx],
             sample_weights=sw,
         )
-        anc_trn = anchor.predict(
-            cache.X_tr[trn_idx], cache.t_tr[trn_idx], cache.static,
-            terrain_dict=cache.terrain_dict, dyn_feats=cache.dyn_tr[trn_idx],
-        )
-        anc_val = anchor.predict(
-            cache.X_tr[val_idx], cache.t_tr[val_idx], cache.static,
-            terrain_dict=cache.terrain_dict, dyn_feats=cache.dyn_tr[val_idx],
-        )
-        anc_te = anchor.predict(
-            cache.X_te, cache.t_te, cache.static,
-            terrain_dict=cache.terrain_dict, dyn_feats=cache.dyn_te,
-        )
-
-        ridge = MultiScalePixelRidge().fit(
-            cache.X_tr[trn_idx],
-            cache.Y_tr[trn_idx],
-            cache.t_tr[trn_idx],
-            anchor_pred=anc_trn,
-            rolling_24h=cache.roll_tr[trn_idx],
-            sample_weights=sw,
-        )
-        rdg_val = ridge.predict(cache.X_tr[val_idx], cache.t_tr[val_idx], anc_val, rolling_24h=cache.roll_tr[val_idx])
-        rdg_te = ridge.predict(cache.X_te, cache.t_te, anc_te, rolling_24h=cache.roll_te)
-
+        r_val = ridge.predict(cache.X_tr[val_idx], cache.t_tr[val_idx], best_fold_bases[fn]["base_val"], cache.tr_arr["rolling"][val_idx])
+        r_te = ridge.predict(cache.X_te, cache.t_te, best_fold_bases[fn]["base_te"], cache.te_arr["rolling"])
         k = len(val_idx)
-        oof_anchor[offset : offset + k] = anc_val
-        oof_ridge[offset : offset + k] = rdg_val
-        offset += k
-        te_anchor_folds.append(anc_te)
-        te_ridge_folds.append(rdg_te)
+        oof_ridge[off : off + k] = r_val
+        off += k
+        te_ridge_folds.append(r_te)
+        sc_r = compute_skill_score(r_val, cache.Y_tr[val_idx], cache.t_tr[val_idx], only_3h=True)["score"]
+        print(f"  [{fn}] n_trn={len(trn_idx)} n_val={len(val_idx)} | PixelRidge={sc_r:.5f} (alphas={ridge.best_alphas}) | {time.time() - t0:.1f}s")
 
-        fold_anchors[fold["name"]] = {
-            "anc_trn": anc_trn.astype(np.float32),
-            "anc_val": anc_val.astype(np.float32),
-            "anc_te": anc_te.astype(np.float32),
-        }
-
-        s_anc = compute_skill_score(postprocess_predictions(anc_val), cache.Y_tr[val_idx], cache.t_tr[val_idx])["score"]
-        s_rdg = compute_skill_score(postprocess_predictions(rdg_val), cache.Y_tr[val_idx], cache.t_tr[val_idx])["score"]
-        print(
-            f"  [{fold['name']}] n_trn={len(trn_idx)} n_val={len(val_idx)} | "
-            f"Anchor={s_anc:.5f} | PixelRidge={s_rdg:.5f} (alphas={ridge.best_alphas}) | {time.time() - t0:.1f}s"
-        )
-
-    save_oof_bundle(work_dir, "anchor", all_val_idx, oof_anchor, np.mean(te_anchor_folds, axis=0))
     save_oof_bundle(work_dir, "pixel_ridge", all_val_idx, oof_ridge, np.mean(te_ridge_folds, axis=0))
 
-    # Cache fold anchors for stage2
-    anc_cache_path = work_dir / "fold_anchors_cache.npz"
     np.savez(
-        anc_cache_path,
-        **{
-            f"{fn}_{k}": v
-            for fn, fd in fold_anchors.items()
-            for k, v in fd.items()
-        },
+        work_dir / "fold_bases_cache.npz",
+        **{f"{fn}_{k}": v for fn, fd in best_fold_bases.items() for k, v in fd.items()},
     )
-    return fold_anchors
+    with open(work_dir / "stage1_meta.json", "w", encoding="utf-8") as f:
+        json.dump({"best_recency_alpha": best_alpha, "best_base_score": best_base_score}, f, indent=2)
+    return best_fold_bases, best_alpha
 
 
 # ---------------------------------------------------------------------------
-# Neural Training Helpers (PyTorch A100 bf16 + EMA + Same-Hour Mixup)
+# Dual-Expert Training (Thermo & Wind separately, bf16 + best(raw, ema) + GFS noise)
 # ---------------------------------------------------------------------------
-def _predict_neural(
+def _partial_skill_2ch(
+    pred_2ch: np.ndarray,
+    true_2ch: np.ndarray,
+    expert_type: str,
+    eval_mask: Optional[np.ndarray] = None,
+) -> Tuple[float, Dict[str, float]]:
+    if eval_mask is not None and np.any(eval_mask):
+        pred_2ch = pred_2ch[eval_mask]
+        true_2ch = true_2ch[eval_mask]
+    p = pred_2ch.copy()
+    if expert_type == "thermo":
+        p[..., 0] = np.clip(p[..., 0], 0.0, 100.0)
+        names = ("RH", "T")
+        denoms = (OFFICIAL_DENOMS[0], OFFICIAL_DENOMS[1])
+    else:
+        names = ("U", "V")
+        denoms = (OFFICIAL_DENOMS[2], OFFICIAL_DENOMS[3])
+    rmse = np.sqrt(np.mean((p - true_2ch) ** 2, axis=(0, 1, 2)))
+    per_var = {names[0]: float(rmse[0]), names[1]: float(rmse[1])}
+    skill = float(1.0 - 0.5 * (rmse[0] / denoms[0] + rmse[1] / denoms[1]))
+    return skill, per_var
+
+
+@torch.no_grad()
+def predict_expert(
     model: nn.Module,
-    x_gfs: np.ndarray,
-    x_wrf: np.ndarray,
-    anchor: np.ndarray,
-    hours: np.ndarray,
+    expert_type: str,
+    arrays: Dict[str, np.ndarray],
+    base_pred: np.ndarray,
+    indices: Optional[np.ndarray],
+    stats: Dict[str, np.ndarray],
     device: torch.device,
-    batch_size: int = 128,
+    batch_size: int = 96,
 ) -> np.ndarray:
     model.eval()
+    var_idx = list(THERMO_IDX if expert_type == "thermo" else WIND_IDX)
+    mu_x = torch.from_numpy(stats["mu_x"]).to(device)
+    sd_x = torch.from_numpy(stats["sd_x"]).to(device)
+    mu_der = torch.from_numpy(stats["mu_der"]).to(device)
+    sd_der = torch.from_numpy(stats["sd_der"]).to(device)
+    res_sd = stats["res_sd"][var_idx]
     amp_dtype = get_amp_dtype(device)
-    out = []
-    n = len(x_gfs)
-    with torch.no_grad():
-        for s in range(0, n, batch_size):
-            e = min(s + batch_size, n)
-            xg = torch.from_numpy(x_gfs[s:e]).to(device, non_blocking=True)
-            xw = torch.from_numpy(x_wrf[s:e]).to(device, non_blocking=True)
-            xa = torch.from_numpy(anchor[s:e]).to(device, non_blocking=True)
-            hr = torch.from_numpy(hours[s:e]).to(device, non_blocking=True)
-            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=amp_dtype is not None):
-                pred = model(xg, xw, xa, hr)
-            out.append(pred.float().cpu().numpy())
-    return np.concatenate(out, axis=0)
+
+    idx_arr = np.arange(len(arrays["hours"]), dtype=np.int64) if indices is None else indices
+    out_list: List[np.ndarray] = []
+    for s in range(0, len(idx_arr), batch_size):
+        b = idx_arr[s : s + batch_size]
+        seq_b = (torch.from_numpy(arrays["seq"][b]).to(device, non_blocking=True) - mu_x) / sd_x
+        der_b = (torch.from_numpy(arrays["derived"][b]).to(device, non_blocking=True) - mu_der) / sd_der
+        dyn_b = torch.from_numpy(arrays["dyn_wrf"][b]).to(device, non_blocking=True)
+        hr_b = torch.from_numpy(arrays["hours"][b]).to(device, non_blocking=True)
+        with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=amp_dtype is not None):
+            if expert_type == "thermo":
+                pred_norm, _ = model(seq_b, der_b, dyn_b, hr_b)
+            else:
+                pred_norm = model(seq_b, der_b, dyn_b, hr_b)
+        out_list.append(pred_norm.float().cpu().numpy())
+
+    pred_phys = base_pred[..., var_idx] + np.concatenate(out_list, axis=0) * res_sd
+    if expert_type == "thermo":
+        pred_phys[..., 0] = np.clip(pred_phys[..., 0], 0.0, 100.0)
+    return pred_phys.astype(np.float32)
 
 
-def train_one_neural_run(
-    arch_name: str,
+def train_single_expert(
+    family: str,
+    expert_type: str,
     config: Dict[str, Any],
-    cache: FeatureCache,
+    cache: FeatureCacheV2,
     trn_idx: np.ndarray,
-    anc_trn: np.ndarray,
+    base_trn: np.ndarray,
+    stats: Dict[str, np.ndarray],
     seed: int,
     epochs: int,
     batch_size: int,
     lr: float,
     device: torch.device,
     val_idx: Optional[np.ndarray] = None,
-    anc_val: Optional[np.ndarray] = None,
-    mixup_alpha: float = 0.4,
-    mixup_stop_frac: float = 0.75,
-    recency_power: float = 0.0,
+    base_val: Optional[np.ndarray] = None,
+    recency_alpha: float = 0.0,
+    gfs_noise_std: float = 0.025,
 ) -> Tuple[nn.Module, int, float, Optional[np.ndarray]]:
     np.random.seed(seed)
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
-    norm_stats = compute_norm_stats(
-        cache.x_gfs_tr[trn_idx],
-        cache.x_wrf_tr[trn_idx],
-        anc_trn,
-        cache.Y_tr[trn_idx],
-    )
-    model = build_neural_model(
-        arch_name=arch_name,
+    var_idx = list(THERMO_IDX if expert_type == "thermo" else WIND_IDX)
+    model = build_expert_model(
+        family=family,
+        expert_type=expert_type,
         config=config,
         grid_coords=cache.grid_coords,
         terrain_static=cache.terrain_dict["terrain_stack"],
-        norm_stats=norm_stats,
     ).to(device)
 
-    criterion = OfficialSkillLoss(grad_weight=float(config.get("grad_weight", 0.04))).to(device)
+    criterion: nn.Module = (
+        ThermoPhysicsLoss(lambda_td=0.03, lambda_grad_t=0.04).to(device)
+        if expert_type == "thermo"
+        else WindPhysicsLoss(lambda_speed=0.05, lambda_div_vort=0.02).to(device)
+    )
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=2e-4)
+    steps_per_ep = max(1, int(math.ceil(len(trn_idx) / batch_size)))
+    total_steps = max(1, epochs * steps_per_ep)
+    warmup_steps = min(steps_per_ep * 2, max(1, total_steps // 10))
 
-    warmup_ep = min(3, max(1, epochs // 8))
-    def lr_lambda(ep_idx: int) -> float:
-        if ep_idx < warmup_ep:
-            return float(ep_idx + 1) / float(warmup_ep)
-        progress = float(ep_idx - warmup_ep) / float(max(1, epochs - warmup_ep))
-        return 0.05 + 0.95 * 0.5 * (1.0 + np.cos(np.pi * progress))
+    def lr_lambda(step: int) -> float:
+        if step < warmup_steps:
+            return float(step + 1) / float(warmup_steps)
+        prog = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        return 0.02 + 0.98 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
-    ema = ModelEMA(model, decay=0.994)
+    ema = ModelEMA(model, decay=0.995)
     amp_dtype = get_amp_dtype(device)
     use_scaler = amp_dtype == torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
-    # Pre-move fold training arrays to CPU pinned-friendly contiguous buffers
-    xg_trn = np.ascontiguousarray(cache.x_gfs_tr[trn_idx])
-    xw_trn = np.ascontiguousarray(cache.x_wrf_tr[trn_idx])
-    y_trn = np.ascontiguousarray(cache.Y_tr[trn_idx])
-    h_trn = np.ascontiguousarray(cache.h_tr[trn_idx])
-    sw_trn = build_recency_weights(cache.t_tr, trn_idx, power=recency_power)
-    prob_trn = sw_trn / sw_trn.sum()
+    mu_x = torch.from_numpy(stats["mu_x"]).to(device)
+    sd_x = torch.from_numpy(stats["sd_x"]).to(device)
+    mu_der = torch.from_numpy(stats["mu_der"]).to(device)
+    sd_der = torch.from_numpy(stats["sd_der"]).to(device)
+    res_sd_t = torch.from_numpy(stats["res_sd"][var_idx]).to(device)
 
-    # Track valid t-1 and t+1 targets strictly inside trn_idx for ConvGRU3D aux loss
-    is_convgru = arch_name == "convgru3d"
-    if is_convgru:
-        trn_pos_map = {int(orig_i): local_i for local_i, orig_i in enumerate(trn_idx)}
-        prev_local = np.array([trn_pos_map.get(int(cache.prev_idx_tr[orig_i]), -1) for orig_i in trn_idx], dtype=np.int64)
-        next_local = np.array([trn_pos_map.get(int(cache.next_idx_tr[orig_i]), -1) for orig_i in trn_idx], dtype=np.int64)
+    seq_trn = np.ascontiguousarray(cache.tr_arr["seq"][trn_idx])
+    der_trn = np.ascontiguousarray(cache.tr_arr["derived"][trn_idx])
+    dyn_trn = np.ascontiguousarray(cache.tr_arr["dyn_wrf"][trn_idx])
+    hr_trn = np.ascontiguousarray(cache.tr_arr["hours"][trn_idx])
+    y_trn = np.ascontiguousarray(cache.Y_tr[trn_idx][..., var_idx])
+    b_trn = np.ascontiguousarray(base_trn[..., var_idx])
+    sw_trn = compute_recency_weights(cache.t_tr, trn_idx, alpha=recency_alpha)
 
-    n_trn = len(trn_idx)
-    best_score = -1e9
+    use_aux = (family == "convgru_unet")
+    if use_aux:
+        trn_map = {int(orig): loc for loc, orig in enumerate(trn_idx)}
+        prev_loc = np.array([trn_map.get(int(cache.prev_idx_tr[orig]), -1) for orig in trn_idx], dtype=np.int64)
+        next_loc = np.array([trn_map.get(int(cache.next_idx_tr[orig]), -1) for orig in trn_idx], dtype=np.int64)
+
+    val_3h_mask = ((cache.tr_arr["hours"][val_idx] % 3) == 0) if val_idx is not None else None
+    best_skill = -1e9
     best_epoch = epochs
     best_state: Optional[Dict[str, torch.Tensor]] = None
     best_val_pred: Optional[np.ndarray] = None
 
     rng = np.random.default_rng(seed)
-    mixup_cutoff = int(np.floor(epochs * mixup_stop_frac))
+    n_trn = len(trn_idx)
 
     for ep in range(1, epochs + 1):
         model.train()
         t_ep = time.time()
-        if recency_power > 0.0:
-            order = rng.choice(n_trn, size=n_trn, replace=True, p=prob_trn)
-        else:
-            order = rng.permutation(n_trn)
-
+        order = rng.permutation(n_trn)
         ep_losses = []
-        do_mixup = (mixup_alpha > 0.0) and (ep <= mixup_cutoff)
 
         for s in range(0, n_trn, batch_size):
             b = order[s : s + batch_size]
-            xg = torch.from_numpy(xg_trn[b]).to(device, non_blocking=True)
-            xw = torch.from_numpy(xw_trn[b]).to(device, non_blocking=True)
-            xa = torch.from_numpy(anc_trn[b]).to(device, non_blocking=True)
-            hr = torch.from_numpy(h_trn[b]).to(device, non_blocking=True)
-            yy = torch.from_numpy(y_trn[b]).to(device, non_blocking=True)
-
-            if do_mixup and not is_convgru:
-                xg, xw, xa, yy = same_hour_mixup_batch(xg, xw, xa, hr, yy, alpha=mixup_alpha)
+            seq_b = (torch.from_numpy(seq_trn[b]).to(device, non_blocking=True) - mu_x) / sd_x
+            der_b = (torch.from_numpy(der_trn[b]).to(device, non_blocking=True) - mu_der) / sd_der
+            if gfs_noise_std > 0.0:
+                seq_b = seq_b + torch.randn_like(seq_b) * gfs_noise_std
+                der_b = der_b + torch.randn_like(der_b) * (0.5 * gfs_noise_std)
+            dyn_b = torch.from_numpy(dyn_trn[b]).to(device, non_blocking=True)
+            hr_b = torch.from_numpy(hr_trn[b]).to(device, non_blocking=True)
+            base_b = torch.from_numpy(b_trn[b]).to(device, non_blocking=True)
+            true_b = torch.from_numpy(y_trn[b]).to(device, non_blocking=True)
+            w_b = torch.from_numpy(sw_trn[b]).to(device, non_blocking=True)
 
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=amp_dtype is not None):
-                if is_convgru:
-                    pred_t, pred_prev, pred_next = model(xg, xw, xa, hr, return_aux=True)
-                    loss = criterion(pred_t, yy)
-                    p_idx = prev_local[b]
-                    n_idx = next_local[b]
-                    vp = p_idx >= 0
-                    vn = n_idx >= 0
-                    if vp.any():
-                        yp = torch.from_numpy(y_trn[p_idx[vp]]).to(device, non_blocking=True)
-                        loss = loss + 0.15 * criterion(pred_prev[torch.from_numpy(vp).to(device)], yp)
-                    if vn.any():
-                        yn = torch.from_numpy(y_trn[n_idx[vn]]).to(device, non_blocking=True)
-                        loss = loss + 0.15 * criterion(pred_next[torch.from_numpy(vn).to(device)], yn)
+                if use_aux:
+                    if expert_type == "thermo":
+                        pred_c, td_c, pred_p, pred_n = model(seq_b, der_b, dyn_b, hr_b, return_aux=True)
+                    else:
+                        pred_c, pred_p, pred_n = model(seq_b, der_b, dyn_b, hr_b, return_aux=True)
+                        td_c = None
                 else:
-                    pred_t = model(xg, xw, xa, hr)
-                    loss = criterion(pred_t, yy)
+                    if expert_type == "thermo":
+                        pred_c, td_c = model(seq_b, der_b, dyn_b, hr_b)
+                    else:
+                        pred_c = model(seq_b, der_b, dyn_b, hr_b)
+                        td_c = None
+
+            with torch.amp.autocast("cuda", enabled=False) if device.type == "cuda" else _nullcontext():
+                if expert_type == "thermo":
+                    loss = criterion(pred_c.float(), td_c.float() if td_c is not None else None, base_b, res_sd_t, true_b, w_b)
+                else:
+                    loss = criterion(pred_c.float(), base_b, res_sd_t, true_b, w_b)
+
+                if use_aux:
+                    p_i = prev_loc[b]
+                    n_i = next_loc[b]
+                    vp = p_i >= 0
+                    vn = n_i >= 0
+                    if vp.any():
+                        vp_t = torch.from_numpy(vp).to(device)
+                        bp_t = torch.from_numpy(b_trn[p_i[vp]]).to(device, non_blocking=True)
+                        yp_t = torch.from_numpy(y_trn[p_i[vp]]).to(device, non_blocking=True)
+                        wp_t = torch.from_numpy(sw_trn[p_i[vp]]).to(device, non_blocking=True)
+                        if expert_type == "thermo":
+                            loss = loss + 0.12 * criterion(pred_p[vp_t].float(), None, bp_t, res_sd_t, yp_t, wp_t)
+                        else:
+                            loss = loss + 0.12 * criterion(pred_p[vp_t].float(), bp_t, res_sd_t, yp_t, wp_t)
+                    if vn.any():
+                        vn_t = torch.from_numpy(vn).to(device)
+                        bn_t = torch.from_numpy(b_trn[n_i[vn]]).to(device, non_blocking=True)
+                        yn_t = torch.from_numpy(y_trn[n_i[vn]]).to(device, non_blocking=True)
+                        wn_t = torch.from_numpy(sw_trn[n_i[vn]]).to(device, non_blocking=True)
+                        if expert_type == "thermo":
+                            loss = loss + 0.12 * criterion(pred_n[vn_t].float(), None, bn_t, res_sd_t, yn_t, wn_t)
+                        else:
+                            loss = loss + 0.12 * criterion(pred_n[vn_t].float(), bn_t, res_sd_t, yn_t, wn_t)
 
             if use_scaler:
                 scaler.scale(loss).backward()
@@ -561,158 +561,58 @@ def train_one_neural_run(
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 optimizer.step()
 
+            scheduler.step()
             ema.update(model)
             ep_losses.append(float(loss.detach().item()))
 
-        scheduler.step()
+        if val_idx is not None and base_val is not None:
+            p_raw = predict_expert(model, expert_type, cache.tr_arr, base_val, val_idx, stats, device)
+            sc_raw, pv_raw = _partial_skill_2ch(p_raw, cache.Y_tr[val_idx][..., var_idx], expert_type, val_3h_mask)
+            cand_sc, cand_pv, cand_p, cand_src = sc_raw, pv_raw, p_raw, "raw"
+            cand_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
-        if val_idx is not None and anc_val is not None:
-            with ema.apply_to(model):
-                val_pred = _predict_neural(
-                    model,
-                    cache.x_gfs_tr[val_idx],
-                    cache.x_wrf_tr[val_idx],
-                    anc_val,
-                    cache.h_tr[val_idx],
-                    device=device,
-                )
-            sc_dict = compute_skill_score(
-                postprocess_predictions(val_pred),
-                cache.Y_tr[val_idx],
-                cache.t_tr[val_idx],
-                only_3h=True,
-            )
-            sc = sc_dict["score"]
-            if sc > best_score:
-                best_score = sc
+            if ep >= 4:
+                with ema.apply_to(model):
+                    p_ema = predict_expert(model, expert_type, cache.tr_arr, base_val, val_idx, stats, device)
+                sc_ema, pv_ema = _partial_skill_2ch(p_ema, cache.Y_tr[val_idx][..., var_idx], expert_type, val_3h_mask)
+                if sc_ema > cand_sc:
+                    cand_sc, cand_pv, cand_p, cand_src = sc_ema, pv_ema, p_ema, "ema"
+                    cand_sd = {k: v.detach().cpu().clone() for k, v in ema.shadow.items()}
+
+            if cand_sc > best_skill:
+                best_skill = cand_sc
                 best_epoch = ep
-                best_state = {k: v.detach().cpu().clone() for k, v in ema.shadow.items()}
-                best_val_pred = val_pred.astype(np.float32)
-            if ep == 1 or ep % 5 == 0 or ep == epochs:
-                rmse_s = {k: round(v, 3) for k, v in sc_dict["rmse"].items()}
+                best_state = cand_sd
+                best_val_pred = cand_p
+            if ep == 1 or ep % 6 == 0 or ep == epochs:
+                pv_s = " ".join(f"{k}={v:.3f}" for k, v in cand_pv.items())
                 print(
-                    f"    ep {ep:02d}/{epochs:02d} | loss={np.mean(ep_losses):.4f} | "
-                    f"val_3h={sc:.5f} (best={best_score:.5f}@{best_epoch}) | {rmse_s} | {time.time() - t_ep:.1f}s"
+                    f"      [{expert_type:6s}] ep {ep:02d}/{epochs:02d} | loss={np.mean(ep_losses):.4f} | "
+                    f"val_3h={cand_sc:.5f} ({cand_src}) best={best_skill:.5f}@{best_epoch} | {pv_s} | {time.time() - t_ep:.1f}s"
                 )
         else:
-            if ep == 1 or ep % 5 == 0 or ep == epochs:
-                print(
-                    f"    [full refit] ep {ep:02d}/{epochs:02d} | loss={np.mean(ep_losses):.4f} | "
-                    f"{time.time() - t_ep:.1f}s"
-                )
+            if ep == 1 or ep % 8 == 0 or ep == epochs:
+                print(f"      [refit {expert_type:6s}] ep {ep:02d}/{epochs:02d} | loss={np.mean(ep_losses):.4f} | {time.time() - t_ep:.1f}s")
 
     if best_state is not None:
         model.load_state_dict(best_state, strict=True)
     else:
         model.load_state_dict(ema.shadow, strict=True)
-    return model, best_epoch, best_score, best_val_pred
+    return model, best_epoch, best_skill, best_val_pred
+
+
+from contextlib import contextmanager as _cm
+
+
+@_cm
+def _nullcontext():
+    yield
 
 
 # ---------------------------------------------------------------------------
-# Family 5: LightGBM Tabular GBDT (Per-Variable)
+# Fast Gram-Based OOF Stacking Optimizer (Global vs 00 UTC Split in Nested CV)
 # ---------------------------------------------------------------------------
-def train_lgbm_cv(
-    cache: FeatureCache,
-    folds: List[Dict[str, Any]],
-    fold_anchors: Dict[str, Dict[str, np.ndarray]],
-    work_dir: Path,
-    hour_stride: int = 3,
-) -> Optional[Dict[str, np.ndarray]]:
-    try:
-        import lightgbm as lgb
-    except ImportError:
-        print("[LightGBM] lightgbm not installed; skipping GBDT family.")
-        return None
-
-    print("\n=== Family 5: LightGBM Physics GBDT (3-Fold Temporal CV) ===")
-    all_val_idx = np.concatenate([f["val_idx"] for f in folds])
-    oof_lgb = np.empty((len(all_val_idx), 70, 35, 4), dtype=np.float32)
-    te_preds = []
-
-    offset = 0
-    for fold in folds:
-        t0 = time.time()
-        fn = fold["name"]
-        trn_idx = fold["trn_idx"]
-        val_idx = fold["val_idx"]
-        anc_trn = fold_anchors[fn]["anc_trn"]
-        anc_val = fold_anchors[fn]["anc_val"]
-        anc_te = fold_anchors[fn]["anc_te"]
-
-        # Subsample training hours by stride (e.g., every 3h -> ~700h * 2450 = 1.7M rows)
-        sub_mask = (np.arange(len(trn_idx)) % hour_stride) == 0
-        sub_trn_idx = trn_idx[sub_mask]
-        sub_anc_trn = anc_trn[sub_mask]
-
-        X_tr_tab, _ = build_lgbm_pixel_features(
-            cache.X_tr, cache.t_tr, cache.static, cache.terrain_dict,
-            cache.roll_tr, cache.dyn_tr, sub_anc_trn, sample_indices=sub_trn_idx,
-        )
-        X_va_tab, va_shape = build_lgbm_pixel_features(
-            cache.X_tr, cache.t_tr, cache.static, cache.terrain_dict,
-            cache.roll_tr, cache.dyn_tr, anc_val, sample_indices=val_idx,
-        )
-        X_te_tab, te_shape = build_lgbm_pixel_features(
-            cache.X_te, cache.t_te, cache.static, cache.terrain_dict,
-            cache.roll_te, cache.dyn_te, anc_te, sample_indices=None,
-        )
-
-        # Validation early stopping only on 3h rows
-        va_3h_mask = (cache.h_tr[val_idx] % 3) == 0
-        va_3h_pix = np.repeat(va_3h_mask, 70 * 35)
-
-        val_out = np.empty((len(val_idx), 70, 35, 4), dtype=np.float32)
-        te_out = np.empty((len(cache.X_te), 70, 35, 4), dtype=np.float32)
-
-        for v_idx, v_name in enumerate(VARS):
-            y_tr_res = (cache.Y_tr[sub_trn_idx, :, :, v_idx] - sub_anc_trn[..., v_idx]).reshape(-1)
-            y_va_res = (cache.Y_tr[val_idx, :, :, v_idx] - anc_val[..., v_idx]).reshape(-1)
-
-            dtrain = lgb.Dataset(X_tr_tab, label=y_tr_res)
-            dval = lgb.Dataset(X_va_tab[va_3h_pix], label=y_va_res[va_3h_pix], reference=dtrain)
-            params = {
-                "objective": "regression",
-                "metric": "rmse",
-                "learning_rate": 0.05,
-                "num_leaves": 95,
-                "min_child_samples": 120,
-                "subsample": 0.8,
-                "subsample_freq": 1,
-                "colsample_bytree": 0.8,
-                "reg_alpha": 1.0,
-                "reg_lambda": 5.0,
-                "n_jobs": -1,
-                "verbose": -1,
-                "seed": 42 + v_idx,
-            }
-            booster = lgb.train(
-                params,
-                dtrain,
-                num_boost_round=900,
-                valid_sets=[dval],
-                callbacks=[lgb.early_stopping(50, verbose=False)],
-            )
-            val_res_pred = booster.predict(X_va_tab).reshape(va_shape)
-            te_res_pred = booster.predict(X_te_tab).reshape(te_shape)
-            val_out[..., v_idx] = anc_val[..., v_idx] + val_res_pred.astype(np.float32)
-            te_out[..., v_idx] = anc_te[..., v_idx] + te_res_pred.astype(np.float32)
-
-        k = len(val_idx)
-        oof_lgb[offset : offset + k] = val_out
-        offset += k
-        te_preds.append(te_out)
-        sc = compute_skill_score(postprocess_predictions(val_out), cache.Y_tr[val_idx], cache.t_tr[val_idx])["score"]
-        print(f"  [{fn}] LightGBM val_3h={sc:.5f} | {time.time() - t0:.1f}s")
-
-    te_mean = np.mean(te_preds, axis=0).astype(np.float32)
-    save_oof_bundle(work_dir, "lgbm", all_val_idx, oof_lgb, te_mean)
-    return {"val_idx": all_val_idx, "oof_pred": oof_lgb, "test_pred": te_mean}
-
-
-# ---------------------------------------------------------------------------
-# OOF Stacking Optimizer (Per-Variable & Nested Band-Aware Check)
-# ---------------------------------------------------------------------------
-def _fit_simplex_weights_for_var(
+def _fit_simplex_weights_gram(
     preds_m: np.ndarray,  # (M, N_eval, H, W)
     target: np.ndarray,   # (N_eval, H, W)
     l2_reg: float = 1e-3,
@@ -720,21 +620,18 @@ def _fit_simplex_weights_for_var(
     m = preds_m.shape[0]
     p_flat = preds_m.reshape(m, -1).astype(np.float64)
     y_flat = target.reshape(-1).astype(np.float64)
-    assert p_flat.shape[1] == y_flat.shape[0], f"shape mismatch {preds_m.shape} vs {target.shape}"
+    n_pts = float(len(y_flat))
+    gram = (p_flat @ p_flat.T) / n_pts
+    rhs = (p_flat @ y_flat) / n_pts
+    y2 = float(np.dot(y_flat, y_flat)) / n_pts
     w0 = np.ones(m, dtype=np.float64) / float(m)
-    # Gram-matrix form: MSE(w) = w'Gw - 2b'w + c (fast, avoids touching millions of pixels per eval)
-    n_el = float(y_flat.shape[0])
-    gram = (p_flat @ p_flat.T) / n_el
-    b_vec = (p_flat @ y_flat) / n_el
-    c_const = float(y_flat @ y_flat) / n_el
 
     try:
         from scipy.optimize import minimize
 
         def obj(w: np.ndarray) -> float:
-            mse = float(w @ gram @ w - 2.0 * (b_vec @ w) + c_const)
-            rmse = float(np.sqrt(max(mse, 0.0) + 1e-12))
-            return rmse + l2_reg * float(np.sum((w - w0) ** 2))
+            mse = max(float(w @ gram @ w - 2.0 * np.dot(w, rhs) + y2), 1e-12)
+            return math.sqrt(mse) + l2_reg * float(np.sum((w - w0) ** 2))
 
         res = minimize(
             obj,
@@ -742,109 +639,93 @@ def _fit_simplex_weights_for_var(
             method="SLSQP",
             bounds=[(0.0, 1.0)] * m,
             constraints={"type": "eq", "fun": lambda w: np.sum(w) - 1.0},
-            options={"maxiter": 200, "ftol": 1e-9},
+            options={"maxiter": 250, "ftol": 1e-10},
         )
         w = np.clip(res.x, 0.0, 1.0)
         return (w / np.maximum(w.sum(), 1e-12)).astype(np.float32)
     except ImportError:
-        # Pure-NumPy projected gradient fallback on simplex
         w = w0.copy()
-        lr = 0.2
-        for _ in range(250):
-            mse = float(w @ gram @ w - 2.0 * (b_vec @ w) + c_const)
-            rmse = np.sqrt(max(mse, 0.0) + 1e-12)
-            grad = (gram @ w - b_vec) / rmse + 2.0 * l2_reg * (w - w0)
-            w = w - lr * grad
-            # Simplex projection
+        for _ in range(300):
+            mse = max(float(w @ gram @ w - 2.0 * np.dot(w, rhs) + y2), 1e-12)
+            grad = (gram @ w - rhs) / math.sqrt(mse) + 2.0 * l2_reg * (w - w0)
+            w = w - 0.2 * grad
             u = np.sort(w)[::-1]
             cssv = np.cumsum(u) - 1.0
             ind = np.arange(1, m + 1)
             cond = u - cssv / ind > 0
             rho = ind[cond][-1]
-            theta = cssv[cond][-1] / float(rho)
-            w = np.maximum(w - theta, 0.0)
+            w = np.maximum(w - cssv[cond][-1] / float(rho), 0.0)
         return w.astype(np.float32)
 
 
 def optimize_ensemble_blend(
     bundles: Dict[str, Dict[str, np.ndarray]],
-    cache: FeatureCache,
+    cache: FeatureCacheV2,
     folds: List[Dict[str, Any]],
 ) -> Dict[str, Any]:
-    # Keep models sharing the full OOF index set
     all_val_idx = np.concatenate([f["val_idx"] for f in folds])
-    valid_names = [
+    valid_names = sorted(
         name for name, b in bundles.items()
         if len(b["val_idx"]) == len(all_val_idx) and np.array_equal(b["val_idx"], all_val_idx)
-    ]
+    )
     if not valid_names:
         raise RuntimeError("No aligned OOF bundles found for stacking.")
 
-    # Filter to 3h evaluation mask matching Kaggle
-    mask_3h = (cache.h_tr[all_val_idx] % 3) == 0
+    mask_3h = (cache.tr_arr["hours"][all_val_idx] % 3) == 0
     eval_idx = all_val_idx[mask_3h]
     Y_eval = cache.Y_tr[eval_idx]
-
-    oof_stack = np.stack([bundles[n]["oof_pred"][mask_3h] for n in valid_names], axis=0)  # (M, N3, 70, 35, 4)
+    h_eval = cache.tr_arr["hours"][eval_idx]
+    oof_stack = np.stack([postprocess_predictions(bundles[n]["oof_pred"][mask_3h]) for n in valid_names], axis=0)
     m = len(valid_names)
-
-    # 1. Global per-variable weights
-    w_global = np.zeros((m, 4), dtype=np.float32)
-    for v_idx in range(4):
-        w_global[:, v_idx] = _fit_simplex_weights_for_var(oof_stack[..., v_idx], Y_eval[..., v_idx])
-
-    # Evaluate global blend in nested leave-one-fold-out CV vs band-aware blend
-    dem = cache.terrain_dict["dem"]
-    band_edges = [2500.0, 4200.0]
-    band_masks = [dem < band_edges[0], (dem >= band_edges[0]) & (dem < band_edges[1]), dem >= band_edges[1]]
 
     fold_ids = np.concatenate([np.full(len(f["val_idx"]), fi) for fi, f in enumerate(folds)])[mask_3h]
     nested_global = np.empty_like(Y_eval, dtype=np.float32)
-    nested_band = np.empty_like(Y_eval, dtype=np.float32)
+    nested_h00 = np.empty_like(Y_eval, dtype=np.float32)
 
     for fi in range(len(folds)):
-        tr_idx_f = np.flatnonzero(fold_ids != fi)
-        va_idx_f = np.flatnonzero(fold_ids == fi)
-        # Materialize explicit (M, n, 70, 35, 4) slices to avoid NumPy advanced-index axis reordering
-        stack_tr = oof_stack[:, tr_idx_f]
-        stack_va = oof_stack[:, va_idx_f]
-        y_tr_f = Y_eval[tr_idx_f]
+        tr_m = fold_ids != fi
+        va_m = fold_ids == fi
+        tr_00 = tr_m & (h_eval == 0)
+        tr_ot = tr_m & (h_eval != 0)
+        va_00 = va_m & (h_eval == 0)
+        va_ot = va_m & (h_eval != 0)
         for v_idx in range(4):
-            wg = _fit_simplex_weights_for_var(stack_tr[..., v_idx], y_tr_f[..., v_idx])
-            nested_global[va_idx_f, :, :, v_idx] = np.tensordot(wg, stack_va[..., v_idx], axes=(0, 0))
-            for bm in band_masks:
-                if not bm.any():
-                    continue
-                p_tr_b = stack_tr[..., v_idx][:, :, bm]   # (M, n_tr, n_pix_band)
-                y_tr_b = y_tr_f[..., v_idx][:, bm]        # (n_tr, n_pix_band)
-                wb = _fit_simplex_weights_for_var(p_tr_b, y_tr_b, l2_reg=5e-3)
-                p_va_b = stack_va[..., v_idx][:, :, bm]
-                blended_b = np.tensordot(wb, p_va_b, axes=(0, 0))  # (n_va, n_pix_band)
-                tmp = nested_band[va_idx_f, :, :, v_idx]            # (n_va, 70, 35) copy
-                tmp[:, bm] = blended_b
-                nested_band[va_idx_f, :, :, v_idx] = tmp
+            wg = _fit_simplex_weights_gram(oof_stack[:, tr_m, :, :, v_idx], Y_eval[tr_m, :, :, v_idx])
+            nested_global[va_m, :, :, v_idx] = np.tensordot(wg, oof_stack[:, va_m, :, :, v_idx], axes=(0, 0))
 
-    sc_global = compute_skill_score(postprocess_predictions(nested_global), Y_eval, only_3h=False)
-    sc_band = compute_skill_score(postprocess_predictions(nested_band), Y_eval, only_3h=False)
+            w00 = _fit_simplex_weights_gram(oof_stack[:, tr_00, :, :, v_idx], Y_eval[tr_00, :, :, v_idx], l2_reg=5e-3)
+            wot = _fit_simplex_weights_gram(oof_stack[:, tr_ot, :, :, v_idx], Y_eval[tr_ot, :, :, v_idx], l2_reg=2e-3)
+            if va_00.any():
+                nested_h00[va_00, :, :, v_idx] = np.tensordot(w00, oof_stack[:, va_00, :, :, v_idx], axes=(0, 0))
+            if va_ot.any():
+                nested_h00[va_ot, :, :, v_idx] = np.tensordot(wot, oof_stack[:, va_ot, :, :, v_idx], axes=(0, 0))
 
-    print("\n=== OOF Stacking Nested CV Comparison ===")
-    print(f"  Global per-var blend : {sc_global['score']:.5f} | {sc_global['rmse']}")
-    print(f"  Band-aware blend     : {sc_band['score']:.5f} | {sc_band['rmse']}")
+    sc_global = compute_skill_score(nested_global, Y_eval, only_3h=False)
+    sc_h00 = compute_skill_score(nested_h00, Y_eval, only_3h=False)
 
-    use_band = sc_band["score"] > (sc_global["score"] + 0.0005)
-    if use_band:
-        w_band = np.zeros((3, m, 4), dtype=np.float32)
-        for bi, bm in enumerate(band_masks):
-            for v_idx in range(4):
-                w_band[bi, :, v_idx] = _fit_simplex_weights_for_var(
-                    oof_stack[..., v_idx][:, :, bm], Y_eval[..., v_idx][:, bm], l2_reg=5e-3
-                )
-        blend_cfg = {
-            "mode": "band",
-            "band_edges": band_edges,
+    print("\n=== Causal OOF Stacking Nested CV Comparison ===")
+    print(f"  Global per-var blend   : {sc_global['score']:.5f} | {sc_global['rmse']}")
+    print(f"  00-UTC split blend     : {sc_h00['score']:.5f} | {sc_h00['rmse']}")
+
+    use_h00 = sc_h00["score"] > (sc_global["score"] + 0.0003)
+    w_global = np.zeros((m, 4), dtype=np.float32)
+    for v_idx in range(4):
+        w_global[:, v_idx] = _fit_simplex_weights_gram(oof_stack[..., v_idx], Y_eval[..., v_idx])
+
+    if use_h00:
+        w_00 = np.zeros((m, 4), dtype=np.float32)
+        w_ot = np.zeros((m, 4), dtype=np.float32)
+        is_00 = (h_eval == 0)
+        for v_idx in range(4):
+            w_00[:, v_idx] = _fit_simplex_weights_gram(oof_stack[:, is_00, :, :, v_idx], Y_eval[is_00, :, :, v_idx], l2_reg=5e-3)
+            w_ot[:, v_idx] = _fit_simplex_weights_gram(oof_stack[:, ~is_00, :, :, v_idx], Y_eval[~is_00, :, :, v_idx], l2_reg=2e-3)
+        blend_cfg: Dict[str, Any] = {
+            "mode": "hour00_split",
             "model_names": valid_names,
-            "weights": w_band,
-            "nested_cv_score": float(sc_band["score"]),
+            "weights": w_ot,
+            "weights_00": w_00,
+            "weights_other": w_ot,
+            "nested_cv_score": float(sc_h00["score"]),
         }
     else:
         blend_cfg = {
@@ -854,365 +735,321 @@ def optimize_ensemble_blend(
             "nested_cv_score": float(sc_global["score"]),
         }
 
-    print("  Selected blend weights (per variable RH, T, U, V):")
-    w_disp = w_global if not use_band else np.mean(blend_cfg["weights"], axis=0)
+    print(f"  Selected blend mode: {blend_cfg['mode']} (weights for RH, T, U, V):")
     for mi, mname in enumerate(valid_names):
-        print(f"    {mname:18s} -> {np.round(w_disp[mi], 3).tolist()}")
-
+        print(f"    {mname:18s} -> {np.round(blend_cfg['weights'][mi], 3).tolist()}")
     return blend_cfg
 
 
 # ---------------------------------------------------------------------------
-# Stage 2: Deep Learning Zoo + GBDT Tournament
+# Stage 2: Dual-Expert Family Specs & Causal CV Tournament
 # ---------------------------------------------------------------------------
-NEURAL_FAMILY_SPECS: Dict[str, Dict[str, Any]] = {
-    "cross_attn_unet": {
-        "arch": "cross_attn_unet",
-        "epochs": 42,
-        "lr": 1.4e-3,
-        "batch_size": 96,
-        "config": {"dim": 96, "gfs_dim": 128, "pixel_emb_dim": 24, "grad_weight": 0.04},
+V2_FAMILY_SPECS: Dict[str, Dict[str, Any]] = {
+    "convgru_unet": {
+        "thermo_epochs": 28,
+        "wind_epochs": 22,
+        "lr": 1.5e-3,
+        "batch_size": 64,
+        "config": {"thermo_ch": 48, "wind_ch": 56, "static_emb_ch": 12, "center_index": 5, "dropout": 0.08},
     },
-    "vit_fno": {
-        "arch": "vit_fno",
-        "epochs": 42,
-        "lr": 1.2e-3,
-        "batch_size": 96,
-        "config": {"dim": 192, "n_blocks": 5, "n_heads": 6, "gfs_dim": 128, "pixel_emb_dim": 24, "grad_weight": 0.04},
+    "fullres_dilated": {
+        "thermo_epochs": 28,
+        "wind_epochs": 22,
+        "lr": 1.5e-3,
+        "batch_size": 64,
+        "config": {"thermo_ch": 64, "wind_ch": 72, "static_emb_ch": 12, "center_index": 5, "dropout": 0.08},
     },
-    "convgru3d": {
-        "arch": "convgru3d",
-        "epochs": 38,
-        "lr": 1.4e-3,
-        "batch_size": 96,
-        "config": {
-            "sub_frame_indices": (5, 6, 7, 8, 9),
-            "sub_offsets": (-2, -1, 0, 1, 2),
-            "gru_dim": 96,
-            "dec_dim": 80,
-            "pixel_emb_dim": 20,
-            "grad_weight": 0.04,
-        },
+    "convnext_vit": {
+        "thermo_epochs": 28,
+        "wind_epochs": 22,
+        "lr": 1.3e-3,
+        "batch_size": 64,
+        "config": {"thermo_dim": 128, "wind_dim": 144, "n_blocks": 3, "num_heads": 4, "static_emb_ch": 12, "center_index": 5, "dropout": 0.08},
     },
 }
 
 
 def run_stage2(
-    cache: FeatureCache,
+    cache: FeatureCacheV2,
     folds: List[Dict[str, Any]],
     work_dir: Path,
     device: torch.device,
     families: Sequence[str],
     quick: bool = False,
-    skip_gbdt: bool = False,
-    recency_power: float = 0.0,
+    force: bool = False,
     extra_oof_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
-    anc_cache_path = work_dir / "fold_anchors_cache.npz"
-    if not anc_cache_path.exists():
-        fold_anchors = run_stage1(cache, folds, work_dir, recency_power=recency_power)
+    bases_cache_path = work_dir / "fold_bases_cache.npz"
+    meta_s1_path = work_dir / "stage1_meta.json"
+    if not bases_cache_path.exists() or not meta_s1_path.exists():
+        fold_bases, best_alpha = run_stage1(cache, folds, work_dir)
     else:
-        raw_anc = np.load(anc_cache_path)
-        fold_anchors = {
-            f["name"]: {
-                "anc_trn": raw_anc[f"{f['name']}_anc_trn"],
-                "anc_val": raw_anc[f"{f['name']}_anc_val"],
-                "anc_te": raw_anc[f"{f['name']}_anc_te"],
-            }
+        raw_b = np.load(bases_cache_path)
+        fold_bases = {
+            f["name"]: {k: raw_b[f"{f['name']}_{k}"] for k in ("base_trn", "base_val", "base_te")}
             for f in folds
         }
+        with open(meta_s1_path, "r", encoding="utf-8") as f:
+            best_alpha = float(json.load(f)["best_recency_alpha"])
 
     all_val_idx = np.concatenate([f["val_idx"] for f in folds])
-    best_epochs_record: Dict[str, List[int]] = {}
+    best_epochs_record: Dict[str, Dict[str, List[int]]] = {}
 
     for fam in families:
-        if fam not in NEURAL_FAMILY_SPECS:
-            raise ValueError(f"Unknown neural family '{fam}'")
-        cached_oof = work_dir / "oof" / f"{fam}_oof.npz"
-        if cached_oof.exists() and not quick:
-            c_data = np.load(cached_oof)
-            if "best_epochs" in c_data.files:
-                best_epochs_record[fam] = c_data["best_epochs"].tolist()
-            print(f"[Skip] Using cached OOF for '{fam}' -> {cached_oof} (best_epochs={best_epochs_record.get(fam)})")
+        if fam not in V2_FAMILY_SPECS:
+            raise ValueError(f"Unknown V2 family '{fam}'")
+        oof_path = work_dir / "oof" / f"{fam}_oof.npz"
+        if oof_path.exists() and not force:
+            cached = np.load(oof_path)
+            ep_t = cached["best_epochs_thermo"].tolist() if "best_epochs_thermo" in cached.files else [24]
+            ep_w = cached["best_epochs_wind"].tolist() if "best_epochs_wind" in cached.files else [18]
+            best_epochs_record[fam] = {"thermo": ep_t, "wind": ep_w}
+            print(f"[Skip] Using cached OOF for '{fam}' -> {oof_path} (thermo={ep_t}, wind={ep_w})")
             continue
-        spec = NEURAL_FAMILY_SPECS[fam]
+
+        spec = V2_FAMILY_SPECS[fam]
         cfg = dict(spec["config"])
-        cfg["gfs_ch"] = int(cache.x_gfs_tr.shape[1])
-        cfg["wrf_ch"] = int(cache.x_wrf_tr.shape[1])
-        epochs = 3 if quick else int(spec["epochs"])
+        ep_t_max = 3 if quick else int(spec["thermo_epochs"])
+        ep_w_max = 3 if quick else int(spec["wind_epochs"])
         bs = int(spec["batch_size"])
         lr = float(spec["lr"])
 
-        print(f"\n=== Training Neural Family '{fam}' (3-Fold Temporal CV, epochs={epochs}, dev={device}) ===")
+        print(f"\n=== Training Dual-Expert Family '{fam}' (3 Causal Folds, T={ep_t_max}ep, W={ep_w_max}ep, alpha={best_alpha}) ===")
         oof_pred = np.empty((len(all_val_idx), 70, 35, 4), dtype=np.float32)
         te_fold_preds = []
-        best_eps = []
+        ep_t_list, ep_w_list = [], []
 
         offset = 0
         for fi, fold in enumerate(folds):
             fn = fold["name"]
-            trn_idx = fold["trn_idx"]
-            val_idx = fold["val_idx"]
-            anc_trn = fold_anchors[fn]["anc_trn"]
-            anc_val = fold_anchors[fn]["anc_val"]
-            anc_te = fold_anchors[fn]["anc_te"]
+            trn_idx, val_idx = fold["trn_idx"], fold["val_idx"]
+            b_trn = fold_bases[fn]["base_trn"]
+            b_val = fold_bases[fn]["base_val"]
+            b_te = fold_bases[fn]["base_te"]
 
+            stats = compute_v2_fold_stats(
+                cache.X_tr[trn_idx], cache.tr_arr["derived"][trn_idx], cache.Y_tr[trn_idx], b_trn
+            )
             print(f"  -> {fam} · {fn} (n_trn={len(trn_idx)}, n_val={len(val_idx)})")
-            model, best_ep, best_sc, val_p = train_one_neural_run(
-                arch_name=spec["arch"],
-                config=cfg,
-                cache=cache,
-                trn_idx=trn_idx,
-                anc_trn=anc_trn,
-                seed=100 * fi + 7,
-                epochs=epochs,
-                batch_size=bs,
-                lr=lr,
-                device=device,
-                val_idx=val_idx,
-                anc_val=anc_val,
-                recency_power=recency_power,
+            m_t, best_ep_t, _, val_t = train_single_expert(
+                fam, "thermo", cfg, cache, trn_idx, b_trn, stats,
+                seed=100 * fi + 11, epochs=ep_t_max, batch_size=bs, lr=lr, device=device,
+                val_idx=val_idx, base_val=b_val, recency_alpha=best_alpha,
             )
-            te_p = _predict_neural(
-                model, cache.x_gfs_te, cache.x_wrf_te, anc_te, cache.h_te, device=device, batch_size=bs
+            te_t = predict_expert(m_t, "thermo", cache.te_arr, b_te, None, stats, device)
+            del m_t
+
+            m_w, best_ep_w, _, val_w = train_single_expert(
+                fam, "wind", cfg, cache, trn_idx, b_trn, stats,
+                seed=100 * fi + 22, epochs=ep_w_max, batch_size=bs, lr=lr, device=device,
+                val_idx=val_idx, base_val=b_val, recency_alpha=best_alpha,
             )
-            k = len(val_idx)
-            oof_pred[offset : offset + k] = val_p
-            offset += k
-            te_fold_preds.append(te_p)
-            best_eps.append(best_ep)
-            del model
+            te_w = predict_expert(m_w, "wind", cache.te_arr, b_te, None, stats, device)
+            del m_w
             if device.type == "cuda":
                 torch.cuda.empty_cache()
 
-        best_epochs_record[fam] = best_eps
-        save_oof_bundle(
-            work_dir,
-            fam,
-            all_val_idx,
-            oof_pred,
-            np.mean(te_fold_preds, axis=0),
-            extra={"best_epochs": np.asarray(best_eps, dtype=np.int64)},
-        )
+            fold_val_4ch = np.concatenate([val_t, val_w], axis=-1)
+            fold_te_4ch = np.concatenate([te_t, te_w], axis=-1)
+            k = len(val_idx)
+            oof_pred[offset : offset + k] = fold_val_4ch
+            offset += k
+            te_fold_preds.append(fold_te_4ch)
+            ep_t_list.append(best_ep_t)
+            ep_w_list.append(best_ep_w)
 
-    if not skip_gbdt and not quick:
-        train_lgbm_cv(cache, folds, fold_anchors, work_dir, hour_stride=3)
+            sc_f = compute_skill_score(fold_val_4ch, cache.Y_tr[val_idx], cache.t_tr[val_idx], only_3h=True)
+            print(f"    [{fn} COMBINED] val_3h={sc_f['score']:.5f} | { {k: round(v, 3) for k, v in sc_f['rmse'].items()} }")
+
+        best_epochs_record[fam] = {"thermo": ep_t_list, "wind": ep_w_list}
+        save_oof_bundle(
+            work_dir, fam, all_val_idx, oof_pred, np.mean(te_fold_preds, axis=0),
+            extra={
+                "best_epochs_thermo": np.asarray(ep_t_list, dtype=np.int64),
+                "best_epochs_wind": np.asarray(ep_w_list, dtype=np.int64),
+            },
+        )
 
     bundles = load_all_oof_bundles(work_dir, extra_oof_dir=extra_oof_dir)
     summary_df = evaluate_oof_summary(bundles, cache, folds)
-    print("\n=== CV Leaderboard Summary (3-Fold Temporal OOF, Official 3h Metric) ===")
+    print("\n=== Causal CV Leaderboard Summary (45 Days May-Jun, Official 3h Metric) ===")
     print(summary_df.to_string(index=False))
     summary_df.to_csv(work_dir / "oof_summary.csv", index=False)
 
     blend_cfg = optimize_ensemble_blend(bundles, cache, folds)
-    # Persist blend_config + optimal epoch counts
     meta_out = {
+        "best_recency_alpha": best_alpha,
         "blend": {
             "mode": blend_cfg["mode"],
             "model_names": blend_cfg["model_names"],
             "weights": blend_cfg["weights"].tolist(),
-            "band_edges": blend_cfg.get("band_edges"),
+            "weights_00": blend_cfg["weights_00"].tolist() if "weights_00" in blend_cfg else None,
+            "weights_other": blend_cfg["weights_other"].tolist() if "weights_other" in blend_cfg else None,
             "nested_cv_score": blend_cfg["nested_cv_score"],
         },
         "best_epochs": best_epochs_record,
     }
     with open(work_dir / "blend_config.json", "w", encoding="utf-8") as f:
         json.dump(meta_out, f, indent=2)
-
     return meta_out
 
 
 # ---------------------------------------------------------------------------
-# Stage 3: Full-Data Multi-Seed Refit + Unified Export (models/modelo.pt + submission.csv)
+# Stage 3: Full-Data Multi-Seed Refit + <95 MB Unified Export + Parity Check
 # ---------------------------------------------------------------------------
+def _state_dict_fp16(model: nn.Module) -> Dict[str, torch.Tensor]:
+    return {
+        k: (v.detach().cpu().half() if torch.is_floating_point(v) else v.detach().cpu())
+        for k, v in model.state_dict().items()
+    }
+
+
 def run_full_submit(
-    cache: FeatureCache,
+    cache: FeatureCacheV2,
     folds: List[Dict[str, Any]],
     work_dir: Path,
     device: torch.device,
     families: Sequence[str],
-    refit_seeds: Sequence[int] = (0, 1),
+    refit_seeds: Sequence[int] = (0, 1, 2),
     quick: bool = False,
-    recency_power: float = 0.0,
+    full_recency_alpha: Optional[float] = None,
     models_out_path: Optional[Path] = None,
     sub_out_path: Optional[Path] = None,
     data_dir: Optional[str] = None,
 ) -> None:
-    print("\n=== STAGE 3: Full-Data Multi-Seed Refit & Unified Export (models/modelo.pt) ===")
+    print("\n=== STAGE 3 (V2): Full-Data Multi-Seed Refit & <95 MB Unified Export ===")
     n_full = len(cache.X_tr)
     full_idx = np.arange(n_full, dtype=np.int64)
-    sw_full = build_recency_weights(cache.t_tr, full_idx, power=recency_power)
 
-    # Load CV blend config if available, else build from available OOFs
     blend_json_path = work_dir / "blend_config.json"
     if blend_json_path.exists():
         with open(blend_json_path, "r", encoding="utf-8") as f:
             meta_cfg = json.load(f)
         blend_cfg = meta_cfg["blend"]
         best_epochs_record = meta_cfg.get("best_epochs", {})
+        rec_alpha = float(full_recency_alpha) if full_recency_alpha is not None else float(meta_cfg.get("best_recency_alpha", 0.35))
     else:
         bundles = load_all_oof_bundles(work_dir)
-        if bundles:
-            bcfg = optimize_ensemble_blend(bundles, cache, folds)
-            blend_cfg = {
+        bcfg = optimize_ensemble_blend(bundles, cache, folds) if bundles else None
+        blend_cfg = (
+            {
                 "mode": bcfg["mode"],
                 "model_names": bcfg["model_names"],
                 "weights": bcfg["weights"].tolist(),
-                "band_edges": bcfg.get("band_edges"),
+                "weights_00": bcfg["weights_00"].tolist() if "weights_00" in bcfg else None,
+                "weights_other": bcfg["weights_other"].tolist() if "weights_other" in bcfg else None,
                 "nested_cv_score": bcfg["nested_cv_score"],
             }
-        else:
-            blend_cfg = {
-                "mode": "global",
-                "model_names": ["anchor", "pixel_ridge"] + list(families),
-                "weights": None,
-                "nested_cv_score": None,
-            }
+            if bcfg
+            else {"mode": "global", "model_names": ["phys_base", "pixel_ridge"] + list(families), "weights": None, "nested_cv_score": None}
+        )
         best_epochs_record = {}
+        rec_alpha = 0.35 if full_recency_alpha is None else float(full_recency_alpha)
 
-    # 1. Fit Anchor & PixelRidge on 100% of train.npz
-    anchor_full = PerPixelAffineAnchor().fit(
+    print(f"  Using full_recency_alpha={rec_alpha:.2f} | seeds={list(refit_seeds)}")
+
+    # 1. Fit CleanPhysicalBase & compact MultiScalePixelRidge on 100% of train.npz
+    phys_base_full = CleanPhysicalBase(lapse_rate_k_per_km=cache.lapse_rate).fit(
         cache.X_tr, cache.Y_tr, cache.t_tr, cache.static,
-        terrain_dict=cache.terrain_dict, dyn_feats=cache.dyn_tr, sample_weights=sw_full,
+        terrain_dict=cache.terrain_dict, anchor=cache.tr_arr["anchor"], recency_alpha=rec_alpha,
     )
-    anc_tr_full = anchor_full.predict(
-        cache.X_tr, cache.t_tr, cache.static,
-        terrain_dict=cache.terrain_dict, dyn_feats=cache.dyn_tr,
+    base_tr_full = phys_base_full.predict(cache.X_tr, cache.t_tr, cache.static, cache.terrain_dict, cache.tr_arr["anchor"])
+    sw_full = compute_recency_weights(cache.t_tr, full_idx, alpha=rec_alpha)
+    ridge_full = MultiScalePixelRidge(n_pca=96, n_rff=96, n_inter=32).fit(
+        cache.X_tr, cache.Y_tr, cache.t_tr, base_pred=base_tr_full,
+        rolling_24h=cache.tr_arr["rolling"], sample_weights=sw_full,
     )
-    ridge_full = MultiScalePixelRidge().fit(
-        cache.X_tr, cache.Y_tr, cache.t_tr,
-        anchor_pred=anc_tr_full, rolling_24h=cache.roll_tr, sample_weights=sw_full,
-    )
+    norm_stats_full = compute_v2_fold_stats(cache.X_tr, cache.tr_arr["derived"], cache.Y_tr, base_tr_full)
 
-    # Determine which neural families have non-trivial blend weight
+    # Determine active neural families from OOF weights
     model_names_cfg = list(blend_cfg["model_names"])
     weights_arr = np.asarray(blend_cfg["weights"], dtype=np.float32) if blend_cfg["weights"] is not None else None
-    active_neural: List[str] = []
+    active_families: List[str] = []
     for fam in families:
         if weights_arr is None or fam not in model_names_cfg:
-            active_neural.append(fam)
+            active_families.append(fam)
             continue
         mi = model_names_cfg.index(fam)
-        max_w = float(weights_arr[mi].max()) if weights_arr.ndim == 2 else float(weights_arr[:, mi, :].max())
+        max_w = float(weights_arr[mi].max())
+        if blend_cfg.get("weights_00") is not None:
+            w00_arr = np.asarray(blend_cfg["weights_00"], dtype=np.float32)
+            max_w = max(max_w, float(w00_arr[mi].max()))
         if max_w >= 0.01:
-            active_neural.append(fam)
+            active_families.append(fam)
         else:
-            print(f"  [Skip Refit] Neural family '{fam}' has max blend weight {max_w:.4f} < 0.01")
+            print(f"  [Skip Refit] Family '{fam}' has max blend weight {max_w:.4f} < 0.01")
 
-    neural_entries: List[Dict[str, Any]] = []
-    norm_stats_full = compute_norm_stats(cache.x_gfs_tr, cache.x_wrf_tr, anc_tr_full, cache.Y_tr)
+    # Budget-aware seed allocation to guarantee models/modelo.pt < 95 MB
+    expert_members: List[Dict[str, Any]] = []
+    est_bytes = 7_500_000  # ~7.5 MB for CleanPhysicalBase + compact PixelRidge + stats
+    max_bytes = 93_000_000  # strict <93 MB budget
 
-    for fam in active_neural:
-        spec = NEURAL_FAMILY_SPECS[fam]
+    for fam in active_families:
+        spec = V2_FAMILY_SPECS[fam]
         cfg = dict(spec["config"])
-        cfg["gfs_ch"] = int(cache.x_gfs_tr.shape[1])
-        cfg["wrf_ch"] = int(cache.x_wrf_tr.shape[1])
-        if fam in best_epochs_record and best_epochs_record[fam]:
-            ep_opt = int(np.clip(round(np.median(best_epochs_record[fam])), 10, spec["epochs"]))
-        else:
-            ep_opt = int(spec["epochs"])
-        epochs = 3 if quick else ep_opt
+        ep_rec = best_epochs_record.get(fam, {})
+        ep_t = 3 if quick else int(np.clip(round(np.median(ep_rec.get("thermo", [spec["thermo_epochs"]]))), 10, spec["thermo_epochs"]))
+        ep_w = 3 if quick else int(np.clip(round(np.median(ep_rec.get("wind", [spec["wind_epochs"]]))), 10, spec["wind_epochs"]))
         bs = int(spec["batch_size"])
         lr = float(spec["lr"])
 
-        for seed in refit_seeds:
-            print(f"  -> Refitting {fam} on 100% train ({n_full}h) | seed={seed} | epochs={epochs}")
-            model, _, _, _ = train_one_neural_run(
-                arch_name=spec["arch"],
-                config=cfg,
-                cache=cache,
-                trn_idx=full_idx,
-                anc_trn=anc_tr_full,
-                seed=int(seed),
-                epochs=epochs,
-                batch_size=bs,
-                lr=lr,
-                device=device,
-                val_idx=None,
-                anc_val=None,
-                recency_power=recency_power,
+        for s_idx, seed in enumerate(refit_seeds):
+            print(f"  -> Refitting '{fam}' on 100% train ({n_full}h) | seed={seed} | T={ep_t}ep, W={ep_w}ep")
+            m_t, _, _, _ = train_single_expert(
+                fam, "thermo", cfg, cache, full_idx, base_tr_full, norm_stats_full,
+                seed=int(seed) * 10 + 1, epochs=ep_t, batch_size=bs, lr=lr, device=device,
+                val_idx=None, base_val=None, recency_alpha=rec_alpha,
             )
-            # Store neural weights in float16 to guarantee < 95 MB unified checkpoint
-            sd_fp16 = {
-                k: (v.detach().cpu().half() if torch.is_floating_point(v) else v.detach().cpu())
-                for k, v in model.state_dict().items()
-            }
-            neural_entries.append(
-                {
-                    "family": fam,
-                    "arch": spec["arch"],
-                    "seed": int(seed),
-                    "config": cfg,
-                    "norm_stats": norm_stats_full,
-                    "state_dict": sd_fp16,
-                }
+            sd_t = _state_dict_fp16(m_t)
+            del m_t
+
+            m_w, _, _, _ = train_single_expert(
+                fam, "wind", cfg, cache, full_idx, base_tr_full, norm_stats_full,
+                seed=int(seed) * 10 + 2, epochs=ep_w, batch_size=bs, lr=lr, device=device,
+                val_idx=None, base_val=None, recency_alpha=rec_alpha,
             )
-            del model
+            sd_w = _state_dict_fp16(m_w)
+            del m_w
             if device.type == "cuda":
                 torch.cuda.empty_cache()
 
-    # Optional LightGBM full refit if lgbm is in blend with weight >= 0.01
-    lgbm_payload = None
-    if "lgbm" in model_names_cfg and weights_arr is not None:
-        mi = model_names_cfg.index("lgbm")
-        max_w = float(weights_arr[mi].max()) if weights_arr.ndim == 2 else float(weights_arr[:, mi, :].max())
-        if max_w >= 0.01:
-            try:
-                import lightgbm as lgb
+            pair_bytes = sum(t.numel() * t.element_size() for t in sd_t.values()) + sum(t.numel() * t.element_size() for t in sd_w.values())
+            if s_idx > 0 and (est_bytes + pair_bytes) > max_bytes:
+                print(f"  [Budget Guard] Stopping extra seeds for '{fam}' to keep checkpoint < 95 MB ({est_bytes/1e6:.1f} MB used).")
+                break
+            est_bytes += pair_bytes
+            expert_members.append(
+                {
+                    "family": fam,
+                    "seed": int(seed),
+                    "config": cfg,
+                    "thermo_state": sd_t,
+                    "wind_state": sd_w,
+                }
+            )
 
-                print("  -> Refitting LightGBM on 100% train...")
-                sub_idx = full_idx[::3]
-                X_full_tab, _ = build_lgbm_pixel_features(
-                    cache.X_tr, cache.t_tr, cache.static, cache.terrain_dict,
-                    cache.roll_tr, cache.dyn_tr, anc_tr_full[sub_idx], sample_indices=sub_idx,
-                )
-                boosters: Dict[str, List[str]] = {}
-                for v_idx, v_name in enumerate(VARS):
-                    y_res = (cache.Y_tr[sub_idx, :, :, v_idx] - anc_tr_full[sub_idx, :, :, v_idx]).reshape(-1)
-                    dtrain = lgb.Dataset(X_full_tab, label=y_res)
-                    params = {
-                        "objective": "regression",
-                        "metric": "rmse",
-                        "learning_rate": 0.05,
-                        "num_leaves": 95,
-                        "min_child_samples": 120,
-                        "subsample": 0.8,
-                        "subsample_freq": 1,
-                        "colsample_bytree": 0.8,
-                        "reg_alpha": 1.0,
-                        "reg_lambda": 5.0,
-                        "n_jobs": -1,
-                        "verbose": -1,
-                        "seed": 100 + v_idx,
-                    }
-                    booster = lgb.train(params, dtrain, num_boost_round=450)
-                    boosters[v_name] = [booster.model_to_string()]
-                lgbm_payload = {"boosters": boosters}
-            except ImportError:
-                pass
-
-    # Re-normalize blend weights over models actually packed into models/modelo.pt
-    available_names = ["anchor", "pixel_ridge"] + active_neural + (["lgbm"] if lgbm_payload else [])
+    # Re-normalize blend weights strictly over packed models
+    packed_names = ["phys_base", "pixel_ridge"] + sorted({e["family"] for e in expert_members})
     if weights_arr is not None:
-        keep_idx = [model_names_cfg.index(n) for n in available_names if n in model_names_cfg]
-        kept_names = [n for n in available_names if n in model_names_cfg]
-        if weights_arr.ndim == 2:
-            w_sub = weights_arr[keep_idx, :]
-            w_sub = w_sub / np.maximum(w_sub.sum(axis=0, keepdims=True), 1e-8)
-        else:
-            w_sub = weights_arr[:, keep_idx, :]
-            w_sub = w_sub / np.maximum(w_sub.sum(axis=1, keepdims=True), 1e-8)
-        final_blend = {
+        keep_idx = [model_names_cfg.index(n) for n in packed_names if n in model_names_cfg]
+        kept_names = [n for n in packed_names if n in model_names_cfg]
+        w_sub = weights_arr[keep_idx, :]
+        w_sub = w_sub / np.maximum(w_sub.sum(axis=0, keepdims=True), 1e-8)
+        final_blend: Dict[str, Any] = {
             "mode": blend_cfg["mode"],
             "model_names": kept_names,
             "weights": w_sub,
-            "band_edges": blend_cfg.get("band_edges"),
         }
+        if blend_cfg["mode"] == "hour00_split" and blend_cfg.get("weights_00") is not None:
+            w00_sub = np.asarray(blend_cfg["weights_00"], dtype=np.float32)[keep_idx, :]
+            w00_sub = w00_sub / np.maximum(w00_sub.sum(axis=0, keepdims=True), 1e-8)
+            final_blend["weights_00"] = w00_sub
+            final_blend["weights_other"] = w_sub
     else:
-        m_av = len(available_names)
+        m_av = len(packed_names)
         final_blend = {
             "mode": "global",
-            "model_names": available_names,
+            "model_names": packed_names,
             "weights": np.full((m_av, 4), 1.0 / float(m_av), dtype=np.float32),
         }
 
@@ -1221,31 +1058,31 @@ def run_full_submit(
     models_out_path.parent.mkdir(parents=True, exist_ok=True)
 
     ckpt_payload = {
-        "version": "1.0",
-        "offsets": list(OFFSETS_DEFAULT),
-        "anchor": anchor_full.to_dict(),
+        "format_version": "v2_dual_experts",
+        "offsets": list(OFFSETS_V2),
+        "lapse_rate_k_per_km": cache.lapse_rate,
+        "phys_base": phys_base_full.to_dict(),
         "pixel_ridge": ridge_full.to_dict(),
-        "neural_models": neural_entries,
-        "lgbm_models": lgbm_payload,
+        "norm_stats": norm_stats_full,
+        "expert_members": expert_members,
         "blend": final_blend,
         "nested_cv_score": blend_cfg.get("nested_cv_score"),
     }
     torch.save(ckpt_payload, str(models_out_path))
     size_mb = models_out_path.stat().st_size / 1e6
-    print(f"[Export] Saved unified checkpoint -> {models_out_path} ({size_mb:.2f} MB)")
-    if size_mb >= 100.0:
-        print(f"WARNING: Checkpoint size {size_mb:.2f} MB >= 100 MB GitHub limit!")
+    print(f"[Export V2] Saved unified checkpoint -> {models_out_path} ({size_mb:.2f} MB | {len(expert_members)} dual-expert members)")
+    assert size_mb < 100.0, f"Checkpoint {size_mb:.2f} MB exceeds 100 MB GitHub limit!"
 
-    # Generate Kaggle submission directly from saved unified checkpoint (proves 100% parity!)
-    print("[Submission] Running end-to-end predict_from_checkpoint() on test.npz...")
-    P_test = predict_from_checkpoint(
-        models_out_path,
-        cache.X_te,
-        cache.t_te,
-        cache.static,
-        device=str(device),
-        batch_size=64,
-    )
+    # End-to-end inference from saved checkpoint + 24h benchmark for REPORTE_PRODUCTO.md
+    t_inf0 = time.perf_counter()
+    P_24 = predict_from_checkpoint(models_out_path, cache.X_te[:36], cache.t_te[:36], cache.static, device=str(device))[:24]
+    dt_24 = time.perf_counter() - t_inf0
+    print(f"[Benchmark] 24h forecast inference on {device}: {dt_24:.3f}s")
+
+    P_test = predict_from_checkpoint(models_out_path, cache.X_te, cache.t_te, cache.static, device=str(device), batch_size=64)
+    parity_diff = float(np.max(np.abs(P_24 - P_test[:24])))
+    print(f"[Parity Check] max_abs_diff(24h slice vs full test) = {parity_diff:.5f}")
+
     sample_path = find_data_file("sample_submission.csv", data_dir)
     sample = pd.read_csv(sample_path)
     pos = {str(k): i for i, k in enumerate(cache.t_te)}
@@ -1258,7 +1095,7 @@ def run_full_submit(
     for k, v in enumerate(VARS):
         sub[v] = np.round(P_test[ti, ri, ci, k], 3)
 
-    assert sub.shape == (646800, 5), f"Unexpected submission shape: {sub.shape}"
+    assert sub.shape == (646800, 5), f"Unexpected shape: {sub.shape}"
     assert list(sub.columns) == ["id", "RH", "T", "U", "V"]
     assert not sub.isna().any().any(), "Submission contains NaNs!"
     assert (sub["RH"] >= 0.0).all() and (sub["RH"] <= 100.0).all(), "RH out of [0, 100]"
@@ -1270,7 +1107,7 @@ def run_full_submit(
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.write(sub_out_path, arcname="submission.csv")
 
-    print(f"[Submission] Verified {sub.shape} -> {sub_out_path} & {zip_path}")
+    print(f"[Submission V2] Verified {sub.shape} -> {sub_out_path} & {zip_path}")
     print(sub[list(VARS)].describe().T[["min", "mean", "max"]].round(3))
 
 
@@ -1278,25 +1115,17 @@ def run_full_submit(
 # CLI Entrypoint
 # ---------------------------------------------------------------------------
 def parse_args() -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="Colab Pro A100 Multi-Paradigm Downscaler Pipeline")
-    ap.add_argument(
-        "--stage",
-        default="all",
-        choices=["stage1", "stage2", "full_submit", "all"],
-        help="Pipeline stage to execute.",
-    )
-    ap.add_argument("--data-dir", default=None, help="Directory with train.npz/test.npz/static.npz")
-    ap.add_argument("--work-dir", default=str(REPO_ROOT / "work_a100"), help="Directory for OOF & checkpoints")
-    ap.add_argument("--extra-oof-dir", default=None, help="Optional dir with teammate *_oof.npz bundles")
-    ap.add_argument(
-        "--families",
-        default="cross_attn_unet,vit_fno,convgru3d",
-        help="Comma-separated neural families from {cross_attn_unet,vit_fno,convgru3d}",
-    )
-    ap.add_argument("--refit-seeds", default="0,1", help="Comma-separated seeds for Stage 3 full-data refit")
-    ap.add_argument("--recency-power", type=float, default=0.0, help="Seasonal recency weighting exponent")
-    ap.add_argument("--skip-gbdt", action="store_true", help="Skip LightGBM family")
-    ap.add_argument("--quick", action="store_true", help="Fast smoke run (3 epochs)")
+    ap = argparse.ArgumentParser(description="V2 Causal Dual-Expert Downscaler Pipeline (Colab A100)")
+    ap.add_argument("--stage", default="all", choices=["stage1", "stage2", "full_submit", "all"])
+    ap.add_argument("--data-dir", default=None)
+    ap.add_argument("--work-dir", default=str(REPO_ROOT / "work_a100_v2"))
+    ap.add_argument("--extra-oof-dir", default=None)
+    ap.add_argument("--families", default="convgru_unet,fullres_dilated,convnext_vit")
+    ap.add_argument("--refit-seeds", default="0,1,2")
+    ap.add_argument("--recency-alpha", type=float, default=None, help="Override Stage 1 recency alpha")
+    ap.add_argument("--full-recency-alpha", type=float, default=None, help="Override Stage 3 full-refit recency alpha")
+    ap.add_argument("--force", action="store_true", help="Re-run families even if cached OOF exists")
+    ap.add_argument("--quick", action="store_true", help="3-epoch smoke run")
     ap.add_argument("--models-out", default=str(REPO_ROOT / "models" / "modelo.pt"))
     ap.add_argument("--sub-out", default=None)
     return ap.parse_args()
@@ -1311,42 +1140,27 @@ def main() -> None:
     families = [s.strip() for s in args.families.split(",") if s.strip()]
     seeds = [int(s.strip()) for s in args.refit_seeds.split(",") if s.strip()]
 
-    print(
-        f"[Env] Device={device} | AMP={get_amp_dtype(device)} | Stage={args.stage} | "
-        f"Families={families} | Quick={quick}"
-    )
-    cache = FeatureCache(data_dir=args.data_dir)
-    folds = make_temporal_folds(cache.t_tr, embargo_hours=12)
+    print(f"[Env V2] Device={device} | AMP={get_amp_dtype(device)} | Stage={args.stage} | Families={families} | Quick={quick}")
+    cache = FeatureCacheV2(data_dir=args.data_dir)
+    folds = make_causal_rolling_folds(cache.t_tr, purge_hours=24)
 
     if args.stage in ("stage1", "all"):
-        fold_anchors = run_stage1(cache, folds, work_dir, recency_power=args.recency_power)
+        run_stage1(cache, folds, work_dir, recency_override=args.recency_alpha)
         bundles = load_all_oof_bundles(work_dir, extra_oof_dir=args.extra_oof_dir)
         print("\n=== Stage 1 Summary ===")
         print(evaluate_oof_summary(bundles, cache, folds).to_string(index=False))
 
     if args.stage in ("stage2", "all"):
         run_stage2(
-            cache=cache,
-            folds=folds,
-            work_dir=work_dir,
-            device=device,
-            families=families,
-            quick=quick,
-            skip_gbdt=args.skip_gbdt,
-            recency_power=args.recency_power,
-            extra_oof_dir=args.extra_oof_dir,
+            cache=cache, folds=folds, work_dir=work_dir, device=device,
+            families=families, quick=quick, force=args.force, extra_oof_dir=args.extra_oof_dir,
         )
 
     if args.stage in ("full_submit", "all"):
         run_full_submit(
-            cache=cache,
-            folds=folds,
-            work_dir=work_dir,
-            device=device,
-            families=families,
-            refit_seeds=seeds,
-            quick=quick,
-            recency_power=args.recency_power,
+            cache=cache, folds=folds, work_dir=work_dir, device=device,
+            families=families, refit_seeds=seeds, quick=quick,
+            full_recency_alpha=args.full_recency_alpha,
             models_out_path=Path(args.models_out),
             sub_out_path=Path(args.sub_out) if args.sub_out else None,
             data_dir=args.data_dir,
