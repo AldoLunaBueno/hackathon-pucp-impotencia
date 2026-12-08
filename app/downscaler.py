@@ -1087,7 +1087,7 @@ def build_lgbm_pixel_features(
 
     roll_wrf = interpolate_gfs_to_wrf(rolling_24h[idx_arr], static)  # (n_sel, 70, 35, 6)
     dyn_sel = dyn_feats[idx_arr]                                      # (n_sel, 70, 35, 9)
-    anc_sel = anchor_pred[idx_arr]                                    # (n_sel, 70, 35, 4)
+    anc_sel = anchor_pred if len(anchor_pred) == n_sel else anchor_pred[idx_arr]  # (n_sel, 70, 35, 4)
 
     static_sel = np.stack(
         [

@@ -913,6 +913,13 @@ def run_stage2(
     for fam in families:
         if fam not in NEURAL_FAMILY_SPECS:
             raise ValueError(f"Unknown neural family '{fam}'")
+        cached_oof = work_dir / "oof" / f"{fam}_oof.npz"
+        if cached_oof.exists() and not quick:
+            c_data = np.load(cached_oof)
+            if "best_epochs" in c_data.files:
+                best_epochs_record[fam] = c_data["best_epochs"].tolist()
+            print(f"[Skip] Using cached OOF for '{fam}' -> {cached_oof} (best_epochs={best_epochs_record.get(fam)})")
+            continue
         spec = NEURAL_FAMILY_SPECS[fam]
         cfg = dict(spec["config"])
         cfg["gfs_ch"] = int(cache.x_gfs_tr.shape[1])
