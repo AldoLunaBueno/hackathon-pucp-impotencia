@@ -690,15 +690,20 @@ def optimize_ensemble_blend(
         va_00 = va_m & (h_eval == 0)
         va_ot = va_m & (h_eval != 0)
         for v_idx in range(4):
-            wg = _fit_simplex_weights_gram(oof_stack[:, tr_m, :, :, v_idx], Y_eval[tr_m, :, :, v_idx])
-            nested_global[va_m, :, :, v_idx] = np.tensordot(wg, oof_stack[:, va_m, :, :, v_idx], axes=(0, 0))
+            oof_v = oof_stack[..., v_idx]   # (M, N3, 70, 35)
+            y_v = Y_eval[..., v_idx]        # (N3, 70, 35)
+            ng_v = nested_global[..., v_idx]
+            nh_v = nested_h00[..., v_idx]
 
-            w00 = _fit_simplex_weights_gram(oof_stack[:, tr_00, :, :, v_idx], Y_eval[tr_00, :, :, v_idx], l2_reg=5e-3)
-            wot = _fit_simplex_weights_gram(oof_stack[:, tr_ot, :, :, v_idx], Y_eval[tr_ot, :, :, v_idx], l2_reg=2e-3)
+            wg = _fit_simplex_weights_gram(oof_v[:, tr_m], y_v[tr_m])
+            ng_v[va_m] = np.tensordot(wg, oof_v[:, va_m], axes=(0, 0))
+
+            w00 = _fit_simplex_weights_gram(oof_v[:, tr_00], y_v[tr_00], l2_reg=5e-3)
+            wot = _fit_simplex_weights_gram(oof_v[:, tr_ot], y_v[tr_ot], l2_reg=2e-3)
             if va_00.any():
-                nested_h00[va_00, :, :, v_idx] = np.tensordot(w00, oof_stack[:, va_00, :, :, v_idx], axes=(0, 0))
+                nh_v[va_00] = np.tensordot(w00, oof_v[:, va_00], axes=(0, 0))
             if va_ot.any():
-                nested_h00[va_ot, :, :, v_idx] = np.tensordot(wot, oof_stack[:, va_ot, :, :, v_idx], axes=(0, 0))
+                nh_v[va_ot] = np.tensordot(wot, oof_v[:, va_ot], axes=(0, 0))
 
     sc_global = compute_skill_score(nested_global, Y_eval, only_3h=False)
     sc_h00 = compute_skill_score(nested_h00, Y_eval, only_3h=False)
@@ -717,8 +722,10 @@ def optimize_ensemble_blend(
         w_ot = np.zeros((m, 4), dtype=np.float32)
         is_00 = (h_eval == 0)
         for v_idx in range(4):
-            w_00[:, v_idx] = _fit_simplex_weights_gram(oof_stack[:, is_00, :, :, v_idx], Y_eval[is_00, :, :, v_idx], l2_reg=5e-3)
-            w_ot[:, v_idx] = _fit_simplex_weights_gram(oof_stack[:, ~is_00, :, :, v_idx], Y_eval[~is_00, :, :, v_idx], l2_reg=2e-3)
+            oof_v = oof_stack[..., v_idx]
+            y_v = Y_eval[..., v_idx]
+            w_00[:, v_idx] = _fit_simplex_weights_gram(oof_v[:, is_00], y_v[is_00], l2_reg=5e-3)
+            w_ot[:, v_idx] = _fit_simplex_weights_gram(oof_v[:, ~is_00], y_v[~is_00], l2_reg=2e-3)
         blend_cfg: Dict[str, Any] = {
             "mode": "hour00_split",
             "model_names": valid_names,
