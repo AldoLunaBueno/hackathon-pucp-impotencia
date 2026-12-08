@@ -18,3 +18,8 @@ venv/
 # Claves y entorno
 .env
 kaggle.json
+
+
+# directorios internos
+references/
+references.zip
