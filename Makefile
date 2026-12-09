@@ -38,8 +38,8 @@ $(VENV)/.installed: requirements.txt | $(VENV_PY)
 
 $(WEB_ENTRY):
 	@echo Compilando frontend en $(WEB_DIR)...
-	npm --prefix $(WEB_DIR) install
-	npm --prefix $(WEB_DIR) run build
+	cd $(WEB_DIR) && npm install
+	cd $(WEB_DIR) && npm run build
 
 setup-py: $(VENV)/.installed
 
