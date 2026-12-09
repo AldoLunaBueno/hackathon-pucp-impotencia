@@ -1,0 +1,10 @@
+{
+  "name": "PachaQaway - Clima Andino 3 km",
+  "short_name": "PachaQaway",
+  "description": "Alertas de heladas, viento y humedad a 3 km para la Cordillera Blanca, Ancash.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F6F4EE",
+  "theme_color": "#1A4B6E",
+  "lang": "es-PE"
+}

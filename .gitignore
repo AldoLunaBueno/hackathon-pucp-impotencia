@@ -23,3 +23,8 @@ kaggle.json
 # directorios internos
 references/
 references.zip
+
+# Frontend dependencies & build cache
+node_modules/
+app/web/dist/
+.vercel/

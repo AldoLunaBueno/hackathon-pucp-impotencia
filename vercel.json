@@ -1,0 +1,8 @@
+{
+  "installCommand": "cd app/web && npm install",
+  "buildCommand": "cd app/web && npm run build",
+  "outputDirectory": "app/web/dist",
+  "rewrites": [
+    { "source": "/((?!api/|assets/|data/|manifest.json).*)", "destination": "/index.html" }
+  ]
+}
